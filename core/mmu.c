@@ -140,8 +140,8 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
 int hv_tlb_tmajor;
 
 void hv_tlb_flush(HvCpu *cpu) {
-    if (cpu->m) cpu->m->stats.tlb_flushes++;
-    if (cpu->m) cpu->m->stats.reset_why[0]++;
+    if (cpu->m) HV_COUNT(cpu->m, cpu->m->stats.tlb_flushes);
+    if (cpu->m) HV_COUNT(cpu->m, cpu->m->stats.reset_why[0]);
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
     hv_ijc_reset(cpu, 1);
     /* Only the entries filled since the last flush can be valid (both logs, unless one ran over). */
@@ -269,7 +269,7 @@ void hv_ijc_switch(HvCpu *cpu) {
 }
 
 void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid) {
-    if (cpu->m) cpu->m->stats.ijc_resets++;
+    if (cpu->m) HV_COUNT(cpu->m, cpu->m->stats.ijc_resets);
     cpu->asid_cid[asid] = 0;
     int cur = current_asid(cpu);
     if (cur == asid || cur < 0) hv_ijc_switch(cpu); /* without ASIDs, any drop may be about the current process */
@@ -281,10 +281,8 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
     if (cpu->pc_state) cpu->pc_state->last_fill[0] = cpu->pc_state->last_fill[1] = 0;
     /* Every entry of the half is dead now (new ids or kernel generation): so are their hints. */
     if (cpu->pc_state) memset(cpu->pc_state->ijc_hint[kernel], 0, sizeof cpu->pc_state->ijc_hint[kernel]);
-    if (cpu->m) {
-        cpu->m->stats.ijc_resets++;
-        memset(cpu->pc_state->ijc_pages[kernel], 0, sizeof cpu->pc_state->ijc_pages[kernel]);
-    }
+    if (cpu->m) HV_COUNT(cpu->m, cpu->m->stats.ijc_resets);
+    if (cpu->pc_state) memset(cpu->pc_state->ijc_pages[kernel], 0, sizeof cpu->pc_state->ijc_pages[kernel]);
     if (kernel) {
         /* Kernel VAs have 0xffff in bits 63..48, so the salt must not make that 0 (the empty tag). */
         if (++cpu->kernel_gen >= 0xffff) {
@@ -308,7 +306,7 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
 /* TTBR0 changed or an ASID was dropped: only user-half (TTBR0) translations go;
    the kernel's TTBR1 entries stay. */
 void hv_tlb_flush_user(HvCpu *cpu) {
-    if (cpu->m) cpu->m->stats.tlb_flushes++;
+    if (cpu->m) HV_COUNT(cpu->m, cpu->m->stats.tlb_flushes);
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     if (n <= HV_USER_FILLS) {
@@ -466,10 +464,10 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
         }
         if (drop) {
             if (remote && !kernel && asid < 0) return 0;
-            m->stats.reset_why[kernel ? 3 : 2]++;
+            HV_COUNT(m, m->stats.reset_why[kernel ? 3 : 2]);
             uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
             if (kernel) ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);
-            else if (asid < 0) m->stats.reset_why[5]++, hv_ijc_reset(cpu, 0); /* every address space: their slots differ, so start the user half over */
+            else if (asid < 0) HV_COUNT(m, m->stats.reset_why[5]), hv_ijc_reset(cpu, 0); /* every address space: their slots differ, so start the user half over */
             else ijc_clear_page(cpu, page, 0, current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48, !remote);
         }
     }
@@ -512,7 +510,7 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     HvMachine *m = cpu->m;
     if (!m) return;
     if (asid < 0) { /* every address space */
-        m->stats.reset_why[5]++;
+        HV_COUNT(m, m->stats.reset_why[5]);
         hv_ijc_reset(cpu, 0);
         return;
     }
@@ -550,7 +548,7 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
         uint64_t a = c << 11 > first ? c << 11 : first, b = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
         for (uint64_t p = a; p <= b; p++)
             if (ucode_has(cpu->pc_state, cid, p << HV_TLB_PAGE_BITS)) {
-                m->stats.reset_why[2]++;
+                HV_COUNT(m, m->stats.reset_why[2]);
                 ijc_clear_page(cpu, p << HV_TLB_PAGE_BITS, 0, salt, 1);
             }
     }
@@ -843,7 +841,7 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
         }
     }
     HvWalk w;
-    cpu->m->stats.fetch_walks++;
+    HV_COUNT(cpu->m, cpu->m->stats.fetch_walks);
     walk_begin(cpu, va);
     hv_mmu_walk(cpu, va, HV_ACC_EXEC, cpu->el, &w);
     if (!w.fsc) tlb_fill(cpu, va, cpu->el, &w);
@@ -928,7 +926,7 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
     if (!(pcs->ijc_keyed[k >> 6] >> (k & 63) & 1)) {
         pcs->ijc_keyed[k >> 6] |= 1ull << (k & 63);
         if (++pcs->ijc_keyed_count > (1u << 17)) { /* an eighth full: start the cache and the filter over */
-            m->stats.reset_why[6]++;
+            HV_COUNT(m, m->stats.reset_why[6]);
             hv_ijc_reset(cpu, 0);
             hv_ijc_reset(cpu, 1);
             memset(pcs->ijc_keyed, 0, sizeof pcs->ijc_keyed);
@@ -1233,7 +1231,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         return;
     }
     walk_begin(cpu, HV_WALK_ANY);
-    m->stats.tlb_flushes++;
+    HV_COUNT(m, m->stats.tlb_flushes);
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     HvTlbStash *s = NULL;
