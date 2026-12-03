@@ -135,7 +135,10 @@ struct HomeView: View {
 
 extension VirtualMac {
     var bytesUsed: Int64 {
-        Int64((try? disk.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?.totalFileAllocatedSize ?? 0)
+        // A disk on a drive can only be measured with its scope open.
+        let lease = diskDrive.flatMap { DriveLease(ref: $0) }
+        defer { lease?.release() }
+        return Int64((try? disk.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?.totalFileAllocatedSize ?? 0)
     }
 
     var lastUsedText: String {
@@ -149,6 +152,7 @@ extension VirtualMac {
         var parts: [String] = []
         if let osName { parts.append(osName) }
         parts.append("\(ramMB / 1024) GB")
+        if let name = diskDrive?.name { parts.append("on \(name)") }
         return parts.joined(separator: " · ")
     }
 }
@@ -186,6 +190,15 @@ private struct MacHero: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 5)
                         .padding(.top, 3)
+                    if let name = mac.driveName {
+                        Text(mac.driveConnected ? "Disk on \(name)"
+                                                : "The drive holding the disk (\(name)) is not connected")
+                            .font(.system(size: 13))
+                            .foregroundStyle(mac.driveConnected ? Desk.dim : Desk.bad)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 5)
+                            .padding(.top, 3)
+                    }
                 }
             }
             .buttonStyle(.plain)
@@ -197,7 +210,8 @@ private struct MacHero: View {
                         Label("Start", systemImage: "play.fill")
                     }
                 }
-                .buttonStyle(DeskButtonStyle())
+                .buttonStyle(DeskButtonStyle(enabled: mac.driveConnected))
+                .disabled(!mac.driveConnected)
                 .padding(.top, 15)
             } else {
                 if let jitNote {

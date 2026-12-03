@@ -47,6 +47,8 @@ struct SessionView: View {
     @State private var zoomFollowing: Task<Void, Never>?
     @State private var helperRunning = false
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
+    /// A disk on a drive: its security scope is held for as long as the engine has the file open.
+    @State private var driveLease: DriveLease?
     @Environment(\.scenePhase) private var scenePhase
 
 
@@ -586,6 +588,21 @@ struct SessionView: View {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         guard !Task.isCancelled else { return }
+        // A disk on a drive: open its scope for as long as the engine has the file open, and do not try to
+        // boot when the drive is away (the engine would only fail to open the disk).
+        if let ref = mac.diskDrive {
+            guard let lease = DriveLease(ref: ref) else {
+                error = "The drive holding this Mac's disk is not connected. Plug it in, then start it again."
+                HengeLog.log("session", "\(mac.name)'s disk (\(ref.name)) is not connected")
+                return
+            }
+            driveLease = lease
+            HengeLog.log("session", "disk on \(ref.name): \(lease.url.path)")
+        }
+        defer {
+            driveLease?.release()
+            driveLease = nil
+        }
         UIApplication.shared.isIdleTimerDisabled = true
         HardwareMouse.shared.start()
         let ram = GuestMemory.prepare(mac)

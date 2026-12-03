@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// One Mac: what it has, and what can be done with it.
 struct MacSettingsView: View {
@@ -7,6 +8,7 @@ struct MacSettingsView: View {
     @State private var mac: VirtualMac
     @State private var confirmDelete = false
     @State private var movingExport = false
+    @State private var pickingDisk = false
     @AppStorage("henge.cpus") private var cpus = 4
 
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
@@ -116,6 +118,13 @@ struct MacSettingsView: View {
                         Text("of \(ByteText.string(UInt64(max(mac.diskBytes, 0))))").font(.system(size: 16)).foregroundStyle(Desk.dim)
                     }
                     DeskBar(fraction: Double(mac.bytesUsed) / Double(max(mac.diskBytes, 1)))
+                    if let name = mac.driveName {
+                        Text(mac.driveConnected ? "The disk is on \(name)."
+                                                : "The drive holding the disk (\(name)) is not connected.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(mac.driveConnected ? Desk.dim : Desk.bad)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
                 .padding(17)
                 .deskCard()
@@ -137,13 +146,24 @@ struct MacSettingsView: View {
             case .failure(let error): machines.lastError = error.localizedDescription
             }
         }
+        .fileImporter(isPresented: $pickingDisk, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let folder): machines.moveDisk(mac, to: folder)
+            case .failure(let error): machines.lastError = error.localizedDescription
+            }
+        }
+        .onChange(of: machines.movingDisk) { moving in
+            guard moving == nil, let fresh = machines.all.first(where: { $0.id == mac.id }) else { return }
+            mac = fresh // the disk moved: show where it is now
+        }
         .confirmationDialog("Delete \(mac.name)?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
                 machines.delete(mac.id)
                 dismiss()
             }
         } message: {
-            Text("Its disk is removed from this \(Device.name).")
+            Text(mac.diskDrive == nil ? "Its disk is removed from this \(Device.name)."
+                                      : "Its disk is deleted from the drive too, so copy anything you want to keep off it first.")
         }
     }
 
@@ -168,6 +188,20 @@ struct MacSettingsView: View {
                 }
                 .padding(17)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            divider
+            if let moving = machines.movingDisk {
+                VStack(alignment: .leading, spacing: 9) {
+                    Text("Moving \(moving)'s disk… keep Henge open").font(.system(size: 15))
+                    DeskBar(fraction: machines.moved)
+                }
+                .padding(17)
+            } else if mac.diskDrive == nil {
+                row("Move Disk to a Drive…", symbol: "externaldrive", tint: Desk.accentLight) { pickingDisk = true }
+            } else {
+                row("Bring Disk Back to this \(Device.name)", symbol: "iphone", tint: Desk.accentLight) {
+                    machines.bringDiskHome(mac)
+                }
             }
             divider
             row("Delete this Mac", symbol: nil, tint: Desk.bad) { confirmDelete = true }

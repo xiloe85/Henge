@@ -38,6 +38,9 @@ struct MacOSRelease: Identifiable, Hashable {
     static let recommended = all.first { $0.id == "24G90" } ?? all[0]
 }
 
+/// The drive the macOS download goes to, kept across launches (nil: this device).
+private let downloadDriveKey = "henge.download.drive"
+
 /// Downloads a restore image and installs it on a new virtual Mac, on the
 /// iPhone: the machine boots its ROM in DFU mode and the restore runs over its
 /// USB port, as Virtualization.framework's installer does on a Mac.
@@ -73,11 +76,16 @@ final class Installer: NSObject, ObservableObject {
         }
     }
 
-    nonisolated static var imageDirectory: URL { Machines.root.appendingPathComponent("Restore images", isDirectory: true) }
+    nonisolated static var imageDirectory: URL {
+        if let ref = downloadDrive, let url = Drive.resolve(ref) { return url }
+        return Machines.root.appendingPathComponent("Restore images", isDirectory: true)
+    }
     nonisolated static func imagePath(_ r: MacOSRelease) -> URL { imageDirectory.appendingPathComponent("\(r.id).ipsw") }
 
     /// The size of the image on this iPhone, if a whole one is there (the listed sizes are rounded).
     static func imageSize(_ r: MacOSRelease) -> Int64? {
+        let lease = downloadDrive.flatMap { DriveLease(ref: $0) }
+        defer { lease?.release() }
         let values = try? imagePath(r).resourceValues(forKeys: [.fileSizeKey])
         guard let size = values?.fileSize, Int64(size) > r.bytes / 2 else { return nil }
         return Int64(size)
@@ -86,6 +94,8 @@ final class Installer: NSObject, ObservableObject {
     static func haveImage(_ r: MacOSRelease) -> Bool { imageSize(r) != nil }
 
     static func deleteImage(_ r: MacOSRelease) {
+        let lease = downloadDrive.flatMap { DriveLease(ref: $0) }
+        defer { lease?.release() }
         try? FileManager.default.removeItem(at: imagePath(r))
         try? FileManager.default.removeItem(at: partPath(r))
     }
@@ -93,12 +103,44 @@ final class Installer: NSObject, ObservableObject {
     nonisolated static func partPath(_ r: MacOSRelease) -> URL { imageDirectory.appendingPathComponent("\(r.id).ipsw.part") }
     /// Bytes of a download that stopped partway, or nil.
     static func partSize(_ r: MacOSRelease) -> Int64? {
+        let lease = downloadDrive.flatMap { DriveLease(ref: $0) }
+        defer { lease?.release() }
         let n = RangedDownload.size(of: partPath(r))
         return n > 0 ? n : nil
     }
 
-    /// Free space an install takes: the new Mac's disk, and the download if it is not here yet.
-    static func spaceNeeded(_ r: MacOSRelease) -> Int64 { (haveImage(r) ? 0 : max(r.bytes - (partSize(r) ?? 0), 0)) + r.macBytes }
+    /// The drive the macOS download goes to. nil: this device. Changing it does not move a download
+    /// already made: the new one starts from nothing there.
+    nonisolated static var downloadDrive: DriveRef? {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: downloadDriveKey) else { return nil }
+            return try? JSONDecoder().decode(DriveRef.self, from: data)
+        }
+        set {
+            if let newValue, let data = try? JSONEncoder().encode(newValue) {
+                UserDefaults.standard.set(data, forKey: downloadDriveKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: downloadDriveKey)
+            }
+        }
+    }
+
+    /// What a restore needs on this device when its disk is on a drive: the restore's work directory
+    /// and the guest's memory file (2 GB and up to 4 GB, see install()).
+    static let restoreRoom: Int64 = 6 << 30
+
+    /// Free space an install takes on this device: the new Mac's disk and the download, unless they are
+    /// on a drive.
+    static func spaceNeeded(_ r: MacOSRelease, diskOnDrive: Bool = false) -> Int64 {
+        let download = downloadDrive == nil && !haveImage(r) ? max(r.bytes - (partSize(r) ?? 0), 0) : 0
+        return download + (diskOnDrive ? restoreRoom : r.macBytes)
+    }
+
+    /// Free space the drive needs for the disk: ~26 GB on APFS, the whole 64 GB where holes are not kept.
+    static func driveSpaceNeeded(_ r: MacOSRelease, sparse: Bool) -> Int64 { sparse ? r.macBytes : 64 << 30 }
+
+    /// Free space the drive needs for the download, when it goes there.
+    static func downloadSpaceNeeded(_ r: MacOSRelease) -> Int64 { haveImage(r) ? 0 : max(r.bytes - (partSize(r) ?? 0), 0) }
 
     func reset() { if !busy { phase = .idle } }
 
@@ -108,7 +150,7 @@ final class Installer: NSObject, ObservableObject {
         grace = .invalid
     }
 
-    func start(_ release: MacOSRelease, name: String, ramMB: Int, cpus: Int, keepImage: Bool) {
+    func start(_ release: MacOSRelease, name: String, ramMB: Int, cpus: Int, keepImage: Bool, diskTo: URL? = nil) {
         guard !busy else { return }
         phase = .checking
         machineName = name
@@ -117,15 +159,27 @@ final class Installer: NSObject, ObservableObject {
             MainActor.assumeIsolated { Installer.shared.endGrace() }
         }
         Task {
-            defer { UIApplication.shared.isIdleTimerDisabled = false; endGrace() }
+            // The picker's URL is security-scoped: hold the drive while the restore writes the disk through it,
+            // and the download's drive while the IPSW is written there. Both go when this Task ends.
+            let diskScoped = diskTo?.startAccessingSecurityScopedResource() ?? false
+            let downloadLease = Self.downloadDrive.flatMap { DriveLease(ref: $0) }
+            defer {
+                if diskScoped { diskTo?.stopAccessingSecurityScopedResource() }
+                downloadLease?.release()
+                UIApplication.shared.isIdleTimerDisabled = false
+                endGrace()
+            }
             var made: VirtualMac?
             do {
-                try checkSpace(release)
+                if Self.downloadDrive != nil && downloadLease == nil {
+                    throw message("The drive the download goes to is not connected. Plug it in, or set Download to this \(Device.name).")
+                }
+                try checkSpace(release, diskTo: diskTo, downloadTo: downloadLease?.url)
                 let rom = try await BootROM.file() // before the long download, so a problem shows up at once
                 HengeLog.log("install", "boot ROM ready")
                 let ipsw = try await download(release)
                 phase = .preparing
-                var mac = try prepare(name: name, ramMB: ramMB, rom: rom)
+                var mac = try prepare(name: name, ramMB: ramMB, rom: rom, diskTo: diskTo)
                 mac.osName = release.name
                 made = mac
                 phase = .installing
@@ -136,18 +190,39 @@ final class Installer: NSObject, ObservableObject {
             } catch {
                 HengeLog.log("install", "failed: \(error.localizedDescription)")
                 // A half-installed Mac is no use, and its disk can be many gigabytes. The download stays.
-                if let made, henge_vm_state() != 1 { try? FileManager.default.removeItem(at: made.directory) }
+                if let made, henge_vm_state() != 1 {
+                    // A half-installed Mac is no use, and its disk may be a 64 GB file on the drive.
+                    if let ref = made.diskDrive, let url = Drive.resolve(ref) { try? FileManager.default.removeItem(at: url) }
+                    try? FileManager.default.removeItem(at: made.directory)
+                }
                 phase = .failed(error.localizedDescription)
             }
         }
     }
 
-    private func checkSpace(_ r: MacOSRelease) throws {
-        let free = (try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage ?? 0
-        let needed = Self.spaceNeeded(r)
-        if free > 0 && free < needed {
-            throw message("This install needs about \(ByteText.string(UInt64(needed))) free; this \(Device.name) has \(ByteText.string(UInt64(free))).")
+    private func checkSpace(_ r: MacOSRelease, diskTo: URL?, downloadTo: URL?) throws {
+        let phoneFree = Drive.freeSpace(URL(fileURLWithPath: NSHomeDirectory()))
+        let phoneNeed = Self.spaceNeeded(r, diskOnDrive: diskTo != nil)
+        if phoneFree > 0 && phoneFree < phoneNeed {
+            throw message("This install needs about \(ByteText.string(UInt64(phoneNeed))) free on this \(Device.name); it has \(ByteText.string(UInt64(phoneFree)))."
+                          + (diskTo != nil ? " That room is the restore's work directory and memory: the disk itself goes on the drive." : ""))
+        }
+        if let diskTo {
+            let sparse = Drive.supportsSparseFiles(diskTo)
+            let need = Self.driveSpaceNeeded(r, sparse: sparse)
+            let free = Drive.freeSpace(diskTo)
+            if free > 0 && free < need {
+                throw message("The drive needs about \(ByteText.string(UInt64(need))) free"
+                              + (sparse ? "" : " (it does not keep sparse files, so the disk takes its whole 64 GB)")
+                              + "; it has \(ByteText.string(UInt64(free))).")
+            }
+        }
+        if let downloadTo {
+            let need = Self.downloadSpaceNeeded(r)
+            let free = Drive.freeSpace(downloadTo)
+            if free > 0 && free < need {
+                throw message("The drive needs about \(ByteText.string(UInt64(need))) free for the download; it has \(ByteText.string(UInt64(free))).")
+            }
         }
     }
 
@@ -193,7 +268,7 @@ final class Installer: NSObject, ObservableObject {
 
     // MARK: The new machine
 
-    private func prepare(name: String, ramMB: Int, rom: URL) throws -> VirtualMac {
+    private func prepare(name: String, ramMB: Int, rom: URL, diskTo folder: URL?) throws -> VirtualMac {
         // A new machine identity, as VZMacMachineIdentifier makes one: a random ECID.
         let ecid = UInt64.random(in: 1 << 40 ..< 1 << 62)
         var mac = VirtualMac(name: name, ecid: ecid, seed: 0, ramMB: ramMB, diskBytes: 64 << 30)
@@ -203,10 +278,27 @@ final class Installer: NSObject, ObservableObject {
         Machines.excludeFromBackup(Machines.root)
         try? fm.removeItem(at: mac.rom)
         try fm.copyItem(at: rom, to: mac.rom)
-        guard fm.createFile(atPath: mac.disk.path, contents: nil) else { throw message("Cannot create the disk.") }
-        let h = try FileHandle(forWritingTo: mac.disk)
+        // The disk, on the drive when one was picked. Only the disk moves: the machine's folder, with its
+        // RAM file, the ROM and machine.json, stays where GuestMemory expects it.
+        var disk = mac.disk
+        if let folder {
+            let dir = folder.appendingPathComponent("Henge", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let safe = name.replacingOccurrences(of: "/", with: "-")
+            disk = dir.appendingPathComponent("\(safe) \(mac.id.uuidString.prefix(8)).img")
+            try? fm.removeItem(at: disk)
+        }
+        guard fm.createFile(atPath: disk.path, contents: nil) else { throw message("Cannot create the disk.") }
+        let h = try FileHandle(forWritingTo: disk)
         try h.truncate(atOffset: UInt64(64) << 30) // sparse: blocks are only used as macOS writes them
         try h.close()
+        if let folder {
+            guard let ref = Drive.ref(for: disk, named: Drive.volumeName(folder) ?? folder.lastPathComponent) else {
+                try? fm.removeItem(at: disk)
+                throw message("The drive's bookmark could not be saved. Keep the drive plugged in and try again.")
+            }
+            mac.diskDrive = ref
+        }
         guard henge_make_aux(mac.aux.path) == 0 else { throw message("Cannot create the auxiliary storage.") }
         let info: [String: Any] = ["name": name, "ecid": ecid, "seed": 0, "ramMB": ramMB]
         try JSONSerialization.data(withJSONObject: info).write(to: mac.directory.appendingPathComponent("machine.json"))

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Download macOS (or use a copy already on this device) and install it on a new Mac.
 struct InstallView: View {
@@ -15,6 +16,10 @@ struct InstallView: View {
     @State private var stageStarted = Date()
     @State private var stageSeen = -1
     @State private var confirmDeleteDownload: MacOSRelease?
+    @State private var pickingDisk = false
+    @State private var pickingDownload = false
+    /// The drive picked for this install's disk. nil: this device.
+    @State private var installDrive: URL?
     @AppStorage("henge.cpus") private var cpus = 4
 
     var body: some View {
@@ -41,6 +46,15 @@ struct InstallView: View {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
                     jitReady = JITBootstrap.ready
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+            }
+            .fileImporter(isPresented: $pickingDisk, allowedContentTypes: [.folder]) { result in
+                if case .success(let url) = result { installDrive = url }
+            }
+            .fileImporter(isPresented: $pickingDownload, allowedContentTypes: [.folder]) { result in
+                if case .success(let url) = result {
+                    Installer.downloadDrive = Drive.ref(for: url, named: Drive.volumeName(url) ?? url.lastPathComponent)
+                    refresh += 1
                 }
             }
         }
@@ -118,13 +132,51 @@ struct InstallView: View {
         }
         .deskCard()
 
+        DeskHeading("Destination")
+        VStack(spacing: 0) {
+            Button { pickingDisk = true } label: {
+                destinationRow("Install on", value: installDrive.map { Drive.volumeName($0) ?? $0.lastPathComponent } ?? "This \(Device.name)")
+            }
+            .buttonStyle(.plain)
+            Rectangle().fill(Desk.hairline).frame(height: 0.5)
+            Button { pickingDownload = true } label: {
+                destinationRow("Download to", value: Installer.downloadDrive?.name ?? "This \(Device.name)")
+            }
+            .buttonStyle(.plain)
+            if installDrive != nil || Installer.downloadDrive != nil {
+                Rectangle().fill(Desk.hairline).frame(height: 0.5)
+                Button {
+                    installDrive = nil
+                    Installer.downloadDrive = nil
+                    refresh += 1
+                } label: {
+                    Text("Keep It All on this \(Device.name)")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Desk.accentLight)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 17)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .deskCard()
+        Text("Only the Mac's disk goes on the drive. Its machine folder, its memory and the restore's own working space stay on this \(Device.name).")
+            .font(.system(size: 13))
+            .foregroundStyle(Desk.dim)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 4)
+            .padding(.top, 8)
+
         Button(Installer.haveImage(release) ? "Install" : "Download and Install") {
-            installer.start(release, name: name.isEmpty ? "Mac" : name, ramMB: ramGB * 1024, cpus: cpus, keepImage: !deleteAfter)
+            installer.start(release, name: name.isEmpty ? "Mac" : name, ramMB: ramGB * 1024, cpus: cpus,
+                            keepImage: !deleteAfter, diskTo: installDrive)
         }
         .buttonStyle(DeskButtonStyle(enabled: jitReady && !Device.chipTooOld))
         .disabled(!jitReady || Device.chipTooOld)
         .padding(.top, 20)
-        Text(Device.chipTooOld ? Device.chipTooOldText : jitReady ? "Keep Henge open and the \(Device.name) plugged in. Needs about \(ByteText.string(UInt64(Installer.spaceNeeded(release)))) free."
+        Text(Device.chipTooOld ? Device.chipTooOldText : jitReady ? needsText
                                 : JITBootstrap.lastFailure ?? "Turn on JIT first. \(jit.automaticDescription)")
             .font(.system(size: 13))
             .foregroundStyle(Desk.dim)
@@ -136,6 +188,30 @@ struct InstallView: View {
                 .buttonStyle(DeskButtonStyle())
                 .padding(.top, 12)
         }
+    }
+
+    /// What the install needs where: this device always needs the restore's own room, and the drive needs
+    /// the disk (and the download, when it goes there too).
+    private var needsText: String {
+        let phone = Installer.spaceNeeded(release, diskOnDrive: installDrive != nil)
+        var text = "Keep Henge open and the \(Device.name) plugged in. Needs about \(ByteText.string(UInt64(phone))) free here"
+        var drive: Int64 = 0
+        if let folder = installDrive { drive += Installer.driveSpaceNeeded(release, sparse: Drive.supportsSparseFiles(folder)) }
+        if Installer.downloadDrive != nil { drive += Installer.downloadSpaceNeeded(release) }
+        if drive > 0 { text += ", and about \(ByteText.string(UInt64(drive))) on the drive" }
+        return text + "."
+    }
+
+    private func destinationRow(_ title: String, value: String) -> some View {
+        HStack(spacing: 8) {
+            Text(title).font(.system(size: 16)).foregroundStyle(Desk.text)
+            Spacer(minLength: 4)
+            Text(value).font(.system(size: 16, weight: .semibold)).foregroundStyle(Desk.dim).lineLimit(1)
+            Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.faint)
+        }
+        .padding(.horizontal, 17)
+        .padding(.vertical, 14)
+        .contentShape(Rectangle())
     }
 
     private func versionRow(_ r: MacOSRelease) -> some View {

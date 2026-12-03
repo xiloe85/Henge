@@ -30,8 +30,23 @@ struct VirtualMac: Identifiable, Codable, Hashable {
 
     var directory: URL { Machines.directory(for: id) }
     var rom: URL { directory.appendingPathComponent("AVPBooter.vmapple2.bin") }
-    var disk: URL { directory.appendingPathComponent("disk.img") }
+    /// The disk kept on a drive outside Henge's folder (a USB drive or an SD card). nil: beside the
+    /// machine, on this device.
+    var diskDrive: DriveRef?
+
+    var disk: URL {
+        if let ref = diskDrive, let url = Drive.resolve(ref) { return url }
+        return directory.appendingPathComponent("disk.img")
+    }
     var aux: URL { directory.appendingPathComponent("auxiliary.bin") }
+
+    /// False when the disk is on a drive that is not plugged in, or whose bookmark no longer resolves.
+    var driveConnected: Bool {
+        guard let ref = diskDrive else { return true }
+        guard let url = Drive.resolve(ref) else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+    var driveName: String? { diskDrive?.name }
 }
 
 /// How much RAM a Mac gets. The engine first asks the kernel to leave it out of Henge's footprint,
@@ -79,6 +94,9 @@ final class Machines: ObservableObject {
     }
 
     @Published private(set) var unpacked: Double = 0
+    /// While a Mac's disk is being copied to or from a drive: its name, and how far along.
+    @Published private(set) var movingDisk: String?
+    @Published private(set) var moved: Double = 0
     /// While a Mac is being exported: its name and how far along.
     @Published private(set) var exporting: String?
     @Published private(set) var exported: Double = 0
@@ -235,6 +253,9 @@ final class Machines: ObservableObject {
     }
 
     private func writeExport(_ mac: VirtualMac) async throws -> URL {
+        // Reading a disk that is on a drive needs its scope open, as the engine does.
+        let lease = mac.diskDrive.flatMap { DriveLease(ref: $0) }
+        defer { lease?.release() }
         let fm = FileManager.default
         let exports = Self.inbox.appendingPathComponent("Exports", isDirectory: true)
         let safeName = mac.name.replacingOccurrences(of: "/", with: "-")
@@ -286,9 +307,104 @@ final class Machines: ObservableObject {
     }
 
     func delete(_ id: UUID) {
+        // The disk may be on a drive: deleting the machine folder would leave it there, taking ~26 GB.
+        if let mac = all.first(where: { $0.id == id }), let ref = mac.diskDrive, let url = Drive.resolve(ref) {
+            let lease = DriveLease(url: url)
+            try? FileManager.default.removeItem(at: url)
+            lease.release()
+            HengeLog.log("drive", "deleted \(mac.name)'s disk on \(ref.name)")
+        }
         try? FileManager.default.removeItem(at: Self.directory(for: id))
         all.removeAll { $0.id == id }
         save()
+    }
+
+    // MARK: Disks on a drive
+
+    /// Copies a Mac's disk onto a drive and points the Mac at it: ~26 GB read and written, not the 64 GB
+    /// the file claims, because SparseCopy leaves the holes alone. The local copy is deleted after.
+    func moveDisk(_ mac: VirtualMac, to folder: URL) {
+        guard movingDisk == nil, mac.diskDrive == nil else { return }
+        movingDisk = mac.name
+        moved = 0
+        lastError = nil
+        UIApplication.shared.isIdleTimerDisabled = true // a locked screen would suspend the copy
+        Task {
+            defer {
+                movingDisk = nil
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+            let scoped = folder.startAccessingSecurityScopedResource()
+            defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+            do {
+                let fm = FileManager.default
+                let dir = folder.appendingPathComponent("Henge", isDirectory: true)
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let safe = mac.name.replacingOccurrences(of: "/", with: "-")
+                let target = dir.appendingPathComponent("\(safe) \(mac.id.uuidString.prefix(8)).img")
+                try? fm.removeItem(at: target) // a copy cut short last time
+                let source = mac.disk
+                try await Task.detached {
+                    try SparseCopy.copy(from: source, to: target) { done, total in
+                        guard total > 0 else { return }
+                        Task { @MainActor in Machines.shared.moved = min(Double(done) / Double(total), 1) }
+                    }
+                }.value
+                guard let ref = Drive.ref(for: target, named: Drive.volumeName(folder) ?? folder.lastPathComponent) else {
+                    throw message("The drive's bookmark could not be saved. Leave the drive plugged in and try again.")
+                }
+                var updated = mac
+                updated.diskDrive = ref
+                update(updated)
+                // Only now, with the Mac pointing at the drive: the ~26 GB comes back to this device.
+                try? fm.removeItem(at: mac.directory.appendingPathComponent("disk.img"))
+                HengeLog.log("drive", "moved \(mac.name)'s disk to \(target.path)")
+            } catch {
+                lastError = error.localizedDescription
+                HengeLog.log("drive", "moving \(mac.name)'s disk failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Copies the disk back onto this device and points the Mac at it again.
+    func bringDiskHome(_ mac: VirtualMac) {
+        guard movingDisk == nil, let ref = mac.diskDrive else { return }
+        movingDisk = mac.name
+        moved = 0
+        lastError = nil
+        UIApplication.shared.isIdleTimerDisabled = true
+        Task {
+            defer {
+                movingDisk = nil
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+            guard let lease = DriveLease(ref: ref) else {
+                lastError = "The drive holding \(mac.name)'s disk is not connected. Plug it in, then try again."
+                return
+            }
+            defer { lease.release() }
+            do {
+                let fm = FileManager.default
+                try fm.createDirectory(at: mac.directory, withIntermediateDirectories: true)
+                let local = mac.directory.appendingPathComponent("disk.img")
+                let partial = mac.directory.appendingPathComponent("disk.img.partial")
+                try? fm.removeItem(at: partial)
+                let source = lease.url
+                try await Task.detached {
+                    try SparseCopy.copy(from: source, to: partial)
+                }.value
+                try? fm.removeItem(at: local)
+                try fm.moveItem(at: partial, to: local)
+                try? fm.removeItem(at: source)
+                var updated = mac
+                updated.diskDrive = nil
+                update(updated)
+                HengeLog.log("drive", "brought \(mac.name)'s disk back to this \(Device.name)")
+            } catch {
+                lastError = error.localizedDescription
+                HengeLog.log("drive", "bringing \(mac.name)'s disk back failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     private var listURL: URL { Self.root.appendingPathComponent("machines.json") }
@@ -313,7 +429,9 @@ final class Machines: ObservableObject {
             HengeLog.log("machines", "machines.json (\(data.count) bytes) could not be read")
             return
         }
-        all = list.filter { FileManager.default.fileExists(atPath: $0.disk.path) }
+        // A Mac whose disk is on a drive stays listed when the drive is away (it is shown as not connected);
+        // one whose disk is gone from this device, with no drive to explain it, is not.
+        all = list.filter { $0.diskDrive != nil || FileManager.default.fileExists(atPath: $0.disk.path) }
     }
 
     private func save() {
