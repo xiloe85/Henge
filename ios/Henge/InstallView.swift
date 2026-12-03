@@ -191,17 +191,35 @@ struct InstallView: View {
         }
     }
 
-    /// What the install needs where: this device always needs the restore's own room, and the drive needs
-    /// the disk (and the download, when it goes there too).
+    /// What the install needs where, in the same numbers checkSpace enforces: this device always needs the
+    /// restore's own room, and each drive gets its own figure (one figure when both go to the same drive).
     private var needsText: String {
         let phone = Installer.spaceNeeded(release, diskOnDrive: installDrive != nil)
-        var text = "Keep Henge open and the \(Device.name) plugged in. Needs about \(ByteText.string(UInt64(phone))) free here"
-        var drive: Int64 = 0
-        if let folder = installDrive { drive += Installer.driveSpaceNeeded(release, sparse: Drive.supportsSparseFiles(folder)) }
-        if Installer.downloadDrive != nil { drive += Installer.downloadSpaceNeeded(release) }
-        if drive > 0 { text += ", and about \(ByteText.string(UInt64(drive))) on the drive" }
+        var text = "Keep Henge open and the \(Device.name) plugged in. Needs about \(size(phone)) free here"
+        let download = Installer.downloadDrive
+        let downloadURL = download.flatMap { Drive.url($0) }
+        var parts: [String] = []
+        var downloadCounted = false
+        if let folder = installDrive {
+            var need = Installer.driveSpaceNeeded(release, sparse: Drive.supportsSparseFiles(folder))
+            var label = Drive.volumeName(folder) ?? folder.lastPathComponent
+            let downloadNeed = Installer.downloadSpaceNeeded(release)
+            if let downloadURL, Drive.sameDrive(folder, downloadURL) {
+                need += downloadNeed
+                downloadCounted = true
+                if downloadNeed > 0 { label += " (the disk and the download)" }
+            }
+            parts.append("about \(size(need)) on \(label)")
+        }
+        if let downloadURL, !downloadCounted {
+            let need = Installer.downloadSpaceNeeded(release)
+            if need > 0 { parts.append("about \(size(need)) on \(download?.name ?? "the drive") for the download") }
+        }
+        if !parts.isEmpty { text += ", and " + parts.joined(separator: ", ") }
         return text + "."
     }
+
+    private func size(_ bytes: Int64) -> String { ByteText.string(UInt64(bytes)) }
 
     private func destinationRow(_ title: String, value: String) -> some View {
         HStack(spacing: 8) {
