@@ -421,6 +421,31 @@ final class Machines: ObservableObject {
         }
     }
 
+    /// Points a Mac whose bookmark no longer resolves at the same file on a drive picked again — the drive
+    /// was renamed, or iOS dropped the bookmark. What lives inside the folder is kept.
+    func reconnect(_ mac: VirtualMac, to folder: URL) {
+        guard let ref = mac.diskDrive else { return }
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        guard let fresh = Drive.ref(for: folder, file: ref.file,
+                                    named: Drive.volumeName(folder) ?? folder.lastPathComponent),
+              let lease = DriveLease(ref: fresh) else {
+            lastError = "That folder does not hold this Mac's disk."
+            return
+        }
+        lease.release()
+        var updated = mac
+        updated.diskDrive = fresh
+        update(updated)
+        guard persisted(mac.id, onDrive: true) else {
+            update(mac)
+            lastError = "The Mac's new disk location could not be saved."
+            return
+        }
+        lastError = nil
+        HengeLog.log("drive", "reconnected \(mac.name)'s disk on \(fresh.name)")
+    }
+
     private var listURL: URL { Self.root.appendingPathComponent("machines.json") }
 
     /// True when the list on disk now says what was asked for. save() only tries, and a Mac whose disk has

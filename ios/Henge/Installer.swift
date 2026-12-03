@@ -88,7 +88,8 @@ final class Installer: NSObject, ObservableObject {
 
     /// The size of the image on this iPhone, if a whole one is there (the listed sizes are rounded).
     static func imageSize(_ r: MacOSRelease) -> Int64? {
-        let lease = downloadDrive.flatMap { DriveLease(ref: $0) }
+        // The drive's folder need not exist yet: no folder, no download.
+        let lease = downloadDrive.flatMap { DriveLease(ref: $0, mustExist: false) }
         defer { lease?.release() }
         if downloadDrive != nil && lease == nil { return nil }
         let values = try? imagePath(r).resourceValues(forKeys: [.fileSizeKey])
@@ -99,7 +100,7 @@ final class Installer: NSObject, ObservableObject {
     static func haveImage(_ r: MacOSRelease) -> Bool { imageSize(r) != nil }
 
     static func deleteImage(_ r: MacOSRelease) {
-        let lease = downloadDrive.flatMap { DriveLease(ref: $0) }
+        let lease = downloadDrive.flatMap { DriveLease(ref: $0, mustExist: false) }
         defer { lease?.release() }
         if downloadDrive != nil && lease == nil { return }
         try? FileManager.default.removeItem(at: imagePath(r))
@@ -109,7 +110,7 @@ final class Installer: NSObject, ObservableObject {
     nonisolated static func partPath(_ r: MacOSRelease) -> URL { imageDirectory.appendingPathComponent("\(r.id).ipsw.part") }
     /// Bytes of a download that stopped partway, or nil.
     static func partSize(_ r: MacOSRelease) -> Int64? {
-        let lease = downloadDrive.flatMap { DriveLease(ref: $0) }
+        let lease = downloadDrive.flatMap { DriveLease(ref: $0, mustExist: false) }
         defer { lease?.release() }
         if downloadDrive != nil && lease == nil { return nil }
         let n = RangedDownload.size(of: partPath(r))
@@ -132,9 +133,10 @@ final class Installer: NSObject, ObservableObject {
         }
     }
 
-    /// What a restore needs on this device when its disk is on a drive: the restore's work directory
-    /// and the guest's memory file (2 GB and up to 4 GB, see install()).
-    static let restoreRoom: Int64 = 6 << 30
+    /// What a restore needs on this device when its disk is on a drive: its work directory, which is also
+    /// idevicerestore's and usbmuxd's cache (host/install.c), a few GB, and the guest's memory file, up to
+    /// the 4 GB install() gives the restore. 10 GB keeps both from fighting a full phone.
+    static let restoreRoom: Int64 = 10 << 30
 
     /// Free space an install takes on this device: the new Mac's disk and the download, unless they are
     /// on a drive.
@@ -169,7 +171,7 @@ final class Installer: NSObject, ObservableObject {
             // The picker's URL is security-scoped: hold the drive while the restore writes the disk through it,
             // and the download's drive while the IPSW is written there. Both go when this Task ends.
             let diskScoped = diskTo?.startAccessingSecurityScopedResource() ?? false
-            let downloadLease = Self.downloadDrive.flatMap { DriveLease(ref: $0) }
+            let downloadLease = Self.downloadDrive.flatMap { DriveLease(ref: $0, mustExist: false) }
             defer {
                 if diskScoped { diskTo?.stopAccessingSecurityScopedResource() }
                 downloadLease?.release()
@@ -199,7 +201,10 @@ final class Installer: NSObject, ObservableObject {
                 // A half-installed Mac is no use, and its disk can be many gigabytes. The download stays.
                 if let made, henge_vm_state() != 1 {
                     // A half-installed Mac is no use, and its disk may be a 64 GB file on the drive.
-                    if let ref = made.diskDrive, let url = Drive.resolve(ref) { try? FileManager.default.removeItem(at: url) }
+                    if let ref = made.diskDrive, let lease = DriveLease(ref: ref) {
+                        try? FileManager.default.removeItem(at: lease.url)
+                        lease.release()
+                    }
                     try? FileManager.default.removeItem(at: made.directory)
                 }
                 phase = .failed(error.localizedDescription)
@@ -214,17 +219,21 @@ final class Installer: NSObject, ObservableObject {
             throw message("This install needs about \(ByteText.string(UInt64(phoneNeed))) free on this \(Device.name); it has \(ByteText.string(UInt64(phoneFree)))."
                           + (diskTo != nil ? " That room is the restore's work directory and memory: the disk itself goes on the drive." : ""))
         }
+        let downloadHere: Bool
+        if let diskTo, let downloadTo { downloadHere = Drive.sameDrive(diskTo, downloadTo) } else { downloadHere = false }
         if let diskTo {
             let sparse = Drive.supportsSparseFiles(diskTo)
-            let need = Self.driveSpaceNeeded(r, sparse: sparse)
+            var need = Self.driveSpaceNeeded(r, sparse: sparse)
+            if downloadHere { need += Self.downloadSpaceNeeded(r) } // both on this drive: one budget
             let free = Drive.freeSpace(diskTo)
             if free > 0 && free < need {
                 throw message("The drive needs about \(ByteText.string(UInt64(need))) free"
                               + (sparse ? "" : " (it does not keep sparse files, so the disk takes its whole 64 GB)")
+                              + (downloadHere ? " (the disk and the download)" : "")
                               + "; it has \(ByteText.string(UInt64(free))).")
             }
         }
-        if let downloadTo {
+        if let downloadTo, !downloadHere {
             let need = Self.downloadSpaceNeeded(r)
             let free = Drive.freeSpace(downloadTo)
             if free > 0 && free < need {

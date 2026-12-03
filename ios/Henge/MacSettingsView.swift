@@ -9,6 +9,7 @@ struct MacSettingsView: View {
     @State private var confirmDelete = false
     @State private var movingExport = false
     @State private var pickingDisk = false
+    @State private var pickingReconnect = false
     @AppStorage("henge.cpus") private var cpus = 4
 
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
@@ -152,6 +153,12 @@ struct MacSettingsView: View {
             case .failure(let error): machines.lastError = error.localizedDescription
             }
         }
+        .fileImporter(isPresented: $pickingReconnect, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let folder): machines.reconnect(mac, to: folder)
+            case .failure(let error): machines.lastError = error.localizedDescription
+            }
+        }
         .onChange(of: machines.movingDisk) { moving in
             guard moving == nil, let fresh = machines.all.first(where: { $0.id == mac.id }) else { return }
             mac = fresh // the disk moved: show where it is now
@@ -199,10 +206,12 @@ struct MacSettingsView: View {
                 .padding(17)
             } else if mac.diskDrive == nil {
                 row("Move Disk to a Drive…", symbol: "externaldrive", tint: Desk.accentLight) { pickingDisk = true }
-            } else {
+            } else if mac.driveConnected {
                 row("Bring Disk Back to this \(Device.name)", symbol: "iphone", tint: Desk.accentLight) {
                     machines.bringDiskHome(mac)
                 }
+            } else {
+                row("Reconnect the Drive…", symbol: "arrow.triangle.2.circlepath", tint: Desk.accentLight) { pickingReconnect = true }
             }
             divider
             row("Delete this Mac", symbol: nil, tint: Desk.bad) { confirmDelete = true }

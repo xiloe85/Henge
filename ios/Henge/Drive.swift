@@ -57,6 +57,18 @@ enum Drive {
         return url.lastPathComponent.isEmpty ? nil : url.lastPathComponent
     }
 
+    /// Whether two URLs are on one volume: by its mount point (/Volumes/<name>), else by the first path component.
+    static func sameDrive(_ a: URL, _ b: URL) -> Bool {
+        let pa = a.standardizedFileURL.pathComponents
+        let pb = b.standardizedFileURL.pathComponents
+        func mount(_ parts: [String]) -> [String]? {
+            guard let i = parts.firstIndex(of: "Volumes"), i + 1 < parts.count else { return nil }
+            return Array(parts[0...i + 1])
+        }
+        if let va = mount(pa), let vb = mount(pb) { return va == vb }
+        return pa.count > 1 && pb.count > 1 && pa[1] == pb[1]
+    }
+
     static func freeSpace(_ url: URL) -> Int64 {
         #if canImport(Darwin)
         return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
@@ -97,14 +109,6 @@ final class DriveLease {
     /// What is being used inside it: the disk, the restore folder, or the folder itself.
     let url: URL
     private var holding = false
-
-    init(url: URL) {
-        base = url
-        self.url = url
-        #if canImport(Darwin)
-        holding = url.startAccessingSecurityScopedResource()
-        #endif
-    }
 
     /// nil when the bookmark cannot be resolved or the file is not there (the drive is away).
     init?(ref: DriveRef, mustExist: Bool = true) {
