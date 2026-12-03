@@ -5,33 +5,35 @@ import Darwin
 import Glibc
 #endif
 
-/// A file outside Henge's own folder — a Mac's disk on a USB drive or an SD card — that iOS only lets
-/// Henge reach through a URL picked in Files. The bookmark is what survives a relaunch; the security
-/// scope is held only while something is using the file.
+/// A folder outside Henge's own container that iOS only lets Henge reach through a URL picked in Files:
+/// the drive root, with what was put inside it. iOS attaches the security scope to the picked folder, not
+/// to files made inside it, so the bookmark is the folder's and the disk is a path relative to it.
 struct DriveRef: Codable, Hashable {
     var bookmark: Data
     /// The volume's name ("USB Drive"), for the UI.
     var name: String
-    /// Where the file was last seen, for the log and for showing it when the drive is away.
+    /// The folder's path when it was picked, for the log and for showing it when the drive is away.
     var path: String
+    /// What lives inside the folder: "Henge/Mac 1A2B3C4D.img", "Restore images", or nil for the folder itself.
+    var file: String?
 }
 
 enum Drive {
-    /// A bookmark for a URL the document picker returned, made while its scope is open.
-    /// `named` overrides the volume's name when the URL is a file inside a picked folder.
-    static func ref(for url: URL, named name: String? = nil) -> DriveRef? {
+    /// A bookmark for the folder the document picker returned, made while its scope is open.
+    static func ref(for folder: URL, file: String? = nil, named name: String? = nil) -> DriveRef? {
         #if canImport(Darwin)
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) else {
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        guard let data = try? folder.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) else {
             return nil
         }
-        return DriveRef(bookmark: data, name: name ?? volumeName(url) ?? url.lastPathComponent, path: url.path)
+        return DriveRef(bookmark: data, name: name ?? volumeName(folder) ?? folder.lastPathComponent, path: folder.path, file: file)
         #else
-        return nil // bookmarks and security scopes are iOS's; the copy can be tried on a Mac's command line
+        return nil // bookmarks and security scopes are iOS's
         #endif
     }
 
+    /// The folder, resolved. The scope is not open: use DriveLease for anything that touches the files.
     static func resolve(_ ref: DriveRef) -> URL? {
         #if canImport(Darwin)
         var stale = false
@@ -41,7 +43,14 @@ enum Drive {
         #endif
     }
 
-    /// The drive's name: iOS mounts external volumes under /Volumes. Falls back to the last component.
+    /// The folder with what lives inside it, resolved (the scope is not open).
+    static func url(_ ref: DriveRef) -> URL? {
+        guard let base = resolve(ref) else { return nil }
+        guard let file = ref.file, !file.isEmpty else { return base }
+        return base.appendingPathComponent(file)
+    }
+
+    /// The drive's name: iOS mounts external volumes under /Volumes. Falls back to the folder's name.
     static func volumeName(_ url: URL) -> String? {
         let parts = url.standardizedFileURL.pathComponents
         if let i = parts.firstIndex(of: "Volumes"), i + 1 < parts.count { return parts[i + 1] }
@@ -79,13 +88,18 @@ enum Drive {
     }
 }
 
-/// An open security scope: the engine reads and writes the disk by path, so the scope has to stay open
-/// for as long as it has the file open.
+/// An open security scope: it belongs to the folder the picker returned, and the engine reads and writes the
+/// disk by path, so the scope has to stay open for as long as the engine has the file open. The scope is
+/// opened before anything is stat'ed: an external file cannot even be looked at without it.
 final class DriveLease {
+    /// The picked folder, whose scope is open.
+    let base: URL
+    /// What is being used inside it: the disk, the restore folder, or the folder itself.
     let url: URL
     private var holding = false
 
     init(url: URL) {
+        base = url
         self.url = url
         #if canImport(Darwin)
         holding = url.startAccessingSecurityScopedResource()
@@ -94,19 +108,23 @@ final class DriveLease {
 
     /// nil when the bookmark cannot be resolved or the file is not there (the drive is away).
     init?(ref: DriveRef, mustExist: Bool = true) {
-        guard let url = Drive.resolve(ref) else { return nil }
-        if mustExist && !FileManager.default.fileExists(atPath: url.path) { return nil }
-        self.url = url
+        guard let base = Drive.resolve(ref) else { return nil }
+        self.base = base
+        url = ref.file.map { base.appendingPathComponent($0) } ?? base
         #if canImport(Darwin)
-        holding = url.startAccessingSecurityScopedResource()
+        holding = base.startAccessingSecurityScopedResource()
         #endif
+        if mustExist && !FileManager.default.fileExists(atPath: url.path) {
+            release()
+            return nil
+        }
     }
 
     func release() {
         guard holding else { return }
         holding = false
         #if canImport(Darwin)
-        url.stopAccessingSecurityScopedResource()
+        base.stopAccessingSecurityScopedResource()
         #endif
     }
 

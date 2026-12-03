@@ -35,7 +35,7 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var diskDrive: DriveRef?
 
     var disk: URL {
-        if let ref = diskDrive, let url = Drive.resolve(ref) { return url }
+        if let ref = diskDrive, let url = Drive.url(ref) { return url }
         return directory.appendingPathComponent("disk.img")
     }
     var aux: URL { directory.appendingPathComponent("auxiliary.bin") }
@@ -43,8 +43,10 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     /// False when the disk is on a drive that is not plugged in, or whose bookmark no longer resolves.
     var driveConnected: Bool {
         guard let ref = diskDrive else { return true }
-        guard let url = Drive.resolve(ref) else { return false }
-        return FileManager.default.fileExists(atPath: url.path)
+        // A file on a drive cannot even be looked at without the scope open, so the lease is the check.
+        guard let lease = DriveLease(ref: ref) else { return false }
+        lease.release()
+        return true
     }
     var driveName: String? { diskDrive?.name }
 }
@@ -308,9 +310,8 @@ final class Machines: ObservableObject {
 
     func delete(_ id: UUID) {
         // The disk may be on a drive: deleting the machine folder would leave it there, taking ~26 GB.
-        if let mac = all.first(where: { $0.id == id }), let ref = mac.diskDrive, let url = Drive.resolve(ref) {
-            let lease = DriveLease(url: url)
-            try? FileManager.default.removeItem(at: url)
+        if let mac = all.first(where: { $0.id == id }), let ref = mac.diskDrive, let lease = DriveLease(ref: ref) {
+            try? FileManager.default.removeItem(at: lease.url)
             lease.release()
             HengeLog.log("drive", "deleted \(mac.name)'s disk on \(ref.name)")
         }
@@ -336,30 +337,38 @@ final class Machines: ObservableObject {
             }
             let scoped = folder.startAccessingSecurityScopedResource()
             defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+            var target: URL?
             do {
                 let fm = FileManager.default
                 let dir = folder.appendingPathComponent("Henge", isDirectory: true)
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 let safe = mac.name.replacingOccurrences(of: "/", with: "-")
-                let target = dir.appendingPathComponent("\(safe) \(mac.id.uuidString.prefix(8)).img")
-                try? fm.removeItem(at: target) // a copy cut short last time
+                let name = "\(safe) \(mac.id.uuidString.prefix(8)).img"
+                let file = dir.appendingPathComponent(name)
+                target = file
+                try? fm.removeItem(at: file) // a copy cut short last time
                 let source = mac.disk
                 try await Task.detached {
-                    try SparseCopy.copy(from: source, to: target) { done, total in
+                    try SparseCopy.copy(from: source, to: file) { done, total in
                         guard total > 0 else { return }
                         Task { @MainActor in Machines.shared.moved = min(Double(done) / Double(total), 1) }
                     }
                 }.value
-                guard let ref = Drive.ref(for: target, named: Drive.volumeName(folder) ?? folder.lastPathComponent) else {
+                guard let ref = Drive.ref(for: folder, file: "Henge/\(name)", named: Drive.volumeName(folder) ?? folder.lastPathComponent) else {
                     throw message("The drive's bookmark could not be saved. Leave the drive plugged in and try again.")
                 }
                 var updated = mac
                 updated.diskDrive = ref
                 update(updated)
+                guard persisted(mac.id, onDrive: true) else {
+                    update(mac) // the list could not be written: keep the Mac as it was
+                    throw message("The Mac's new disk location could not be saved. Nothing was deleted from this \(Device.name).")
+                }
                 // Only now, with the Mac pointing at the drive: the ~26 GB comes back to this device.
                 try? fm.removeItem(at: mac.directory.appendingPathComponent("disk.img"))
-                HengeLog.log("drive", "moved \(mac.name)'s disk to \(target.path)")
+                HengeLog.log("drive", "moved \(mac.name)'s disk to \(file.path)")
             } catch {
+                if let target { try? FileManager.default.removeItem(at: target) } // a copy cut short is no use
                 lastError = error.localizedDescription
                 HengeLog.log("drive", "moving \(mac.name)'s disk failed: \(error.localizedDescription)")
             }
@@ -395,12 +404,17 @@ final class Machines: ObservableObject {
                 }.value
                 try? fm.removeItem(at: local)
                 try fm.moveItem(at: partial, to: local)
-                try? fm.removeItem(at: source)
                 var updated = mac
                 updated.diskDrive = nil
                 update(updated)
+                guard persisted(mac.id, onDrive: false) else {
+                    update(mac) // the list could not be written: the Mac still points at the drive
+                    throw message("The Mac's disk location could not be saved. The copy on the drive is untouched.")
+                }
+                try? fm.removeItem(at: source)
                 HengeLog.log("drive", "brought \(mac.name)'s disk back to this \(Device.name)")
             } catch {
+                try? FileManager.default.removeItem(at: mac.directory.appendingPathComponent("disk.img.partial"))
                 lastError = error.localizedDescription
                 HengeLog.log("drive", "bringing \(mac.name)'s disk back failed: \(error.localizedDescription)")
             }
@@ -408,6 +422,15 @@ final class Machines: ObservableObject {
     }
 
     private var listURL: URL { Self.root.appendingPathComponent("machines.json") }
+
+    /// True when the list on disk now says what was asked for. save() only tries, and a Mac whose disk has
+    /// just been moved must not lose its new location (or its old file) over a write that did not land.
+    private func persisted(_ id: UUID, onDrive: Bool) -> Bool {
+        guard let data = try? Data(contentsOf: listURL),
+              let list = try? JSONDecoder().decode([VirtualMac].self, from: data),
+              let mac = list.first(where: { $0.id == id }) else { return false }
+        return (mac.diskDrive != nil) == onDrive
+    }
 
     /// Disk images are tens of gigabytes: keep them out of iCloud and computer backups.
     private func excludeFromBackup() { Self.excludeFromBackup(Self.root) }

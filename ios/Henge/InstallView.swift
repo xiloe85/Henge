@@ -53,7 +53,8 @@ struct InstallView: View {
             }
             .fileImporter(isPresented: $pickingDownload, allowedContentTypes: [.folder]) { result in
                 if case .success(let url) = result {
-                    Installer.downloadDrive = Drive.ref(for: url, named: Drive.volumeName(url) ?? url.lastPathComponent)
+                    Installer.downloadDrive = Drive.ref(for: url, file: "Restore images",
+                                                        named: Drive.volumeName(url) ?? url.lastPathComponent)
                     refresh += 1
                 }
             }

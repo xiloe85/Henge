@@ -77,7 +77,11 @@ final class Installer: NSObject, ObservableObject {
     }
 
     nonisolated static var imageDirectory: URL {
-        if let ref = downloadDrive, let url = Drive.resolve(ref) { return url }
+        if let ref = downloadDrive {
+            let folder = Drive.resolve(ref)?.appendingPathComponent(ref.file ?? "Restore images")
+            // Set but away: never this device's folder, or a download would quietly split in two.
+            return folder ?? URL(fileURLWithPath: "/dev/null/henge-drive-away")
+        }
         return Machines.root.appendingPathComponent("Restore images", isDirectory: true)
     }
     nonisolated static func imagePath(_ r: MacOSRelease) -> URL { imageDirectory.appendingPathComponent("\(r.id).ipsw") }
@@ -86,6 +90,7 @@ final class Installer: NSObject, ObservableObject {
     static func imageSize(_ r: MacOSRelease) -> Int64? {
         let lease = downloadDrive.flatMap { DriveLease(ref: $0) }
         defer { lease?.release() }
+        if downloadDrive != nil && lease == nil { return nil }
         let values = try? imagePath(r).resourceValues(forKeys: [.fileSizeKey])
         guard let size = values?.fileSize, Int64(size) > r.bytes / 2 else { return nil }
         return Int64(size)
@@ -96,6 +101,7 @@ final class Installer: NSObject, ObservableObject {
     static func deleteImage(_ r: MacOSRelease) {
         let lease = downloadDrive.flatMap { DriveLease(ref: $0) }
         defer { lease?.release() }
+        if downloadDrive != nil && lease == nil { return }
         try? FileManager.default.removeItem(at: imagePath(r))
         try? FileManager.default.removeItem(at: partPath(r))
     }
@@ -105,6 +111,7 @@ final class Installer: NSObject, ObservableObject {
     static func partSize(_ r: MacOSRelease) -> Int64? {
         let lease = downloadDrive.flatMap { DriveLease(ref: $0) }
         defer { lease?.release() }
+        if downloadDrive != nil && lease == nil { return nil }
         let n = RangedDownload.size(of: partPath(r))
         return n > 0 ? n : nil
     }
@@ -174,7 +181,7 @@ final class Installer: NSObject, ObservableObject {
                 if Self.downloadDrive != nil && downloadLease == nil {
                     throw message("The drive the download goes to is not connected. Plug it in, or set Download to this \(Device.name).")
                 }
-                try checkSpace(release, diskTo: diskTo, downloadTo: downloadLease?.url)
+                try checkSpace(release, diskTo: diskTo, downloadTo: downloadLease?.base)
                 let rom = try await BootROM.file() // before the long download, so a problem shows up at once
                 HengeLog.log("install", "boot ROM ready")
                 let ipsw = try await download(release)
@@ -278,8 +285,11 @@ final class Installer: NSObject, ObservableObject {
         Machines.excludeFromBackup(Machines.root)
         try? fm.removeItem(at: mac.rom)
         try fm.copyItem(at: rom, to: mac.rom)
-        // The disk, on the drive when one was picked. Only the disk moves: the machine's folder, with its
-        // RAM file, the ROM and machine.json, stays where GuestMemory expects it.
+        guard henge_make_aux(mac.aux.path) == 0 else { throw message("Cannot create the auxiliary storage.") }
+        let info: [String: Any] = ["name": name, "ecid": ecid, "seed": 0, "ramMB": ramMB]
+        try JSONSerialization.data(withJSONObject: info).write(to: mac.directory.appendingPathComponent("machine.json"))
+        // The disk last, so nothing that can fail leaves a 64 GB sparse file on the user's drive. Only the disk
+        // moves: the machine's folder, with its RAM file, the ROM and machine.json, stays where GuestMemory expects it.
         var disk = mac.disk
         if let folder {
             let dir = folder.appendingPathComponent("Henge", isDirectory: true)
@@ -293,15 +303,13 @@ final class Installer: NSObject, ObservableObject {
         try h.truncate(atOffset: UInt64(64) << 30) // sparse: blocks are only used as macOS writes them
         try h.close()
         if let folder {
-            guard let ref = Drive.ref(for: disk, named: Drive.volumeName(folder) ?? folder.lastPathComponent) else {
+            guard let ref = Drive.ref(for: folder, file: "Henge/\(disk.lastPathComponent)",
+                                      named: Drive.volumeName(folder) ?? folder.lastPathComponent) else {
                 try? fm.removeItem(at: disk)
                 throw message("The drive's bookmark could not be saved. Keep the drive plugged in and try again.")
             }
             mac.diskDrive = ref
         }
-        guard henge_make_aux(mac.aux.path) == 0 else { throw message("Cannot create the auxiliary storage.") }
-        let info: [String: Any] = ["name": name, "ecid": ecid, "seed": 0, "ramMB": ramMB]
-        try JSONSerialization.data(withJSONObject: info).write(to: mac.directory.appendingPathComponent("machine.json"))
         mac.diskBytes = 64 << 30
         HengeLog.log("install", "new machine \(name): ECID \(ecid), 64 GB disk")
         return mac

@@ -163,7 +163,8 @@ struct MacSettingsView: View {
             }
         } message: {
             Text(mac.diskDrive == nil ? "Its disk is removed from this \(Device.name)."
-                                      : "Its disk is deleted from the drive too, so copy anything you want to keep off it first.")
+                 : mac.driveConnected ? "Its disk is deleted from the drive too, so copy anything you want to keep off it first."
+                 : "The drive is not connected, so its disk stays on the drive.")
         }
     }
 

@@ -600,6 +600,9 @@ struct SessionView: View {
             HengeLog.log("session", "disk on \(ref.name): \(lease.url.path)")
         }
         defer {
+            // The scope must outlive the engine's open file: if the view goes away with the Mac still running,
+            // nothing would show it, so stop it before the scope closes.
+            if henge_vm_state() == 1 { henge_vm_stop() }
             driveLease?.release()
             driveLease = nil
         }
