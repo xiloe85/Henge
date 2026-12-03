@@ -110,7 +110,10 @@ targets:
         script: |
           set -e
           cd "$SRCROOT/.."
-          make ios-lib build/henge-agent.gz build/tl-samples.dmg
+          # xcodebuild exports SDKROOT=iphoneos. The Mac programs this builds (tl-samples.dmg's samples,
+          # henge-agent) are macOS targets: with that SDKROOT they meet iPhoneOS's headers instead and
+          # stop at Foundation/NSURL.h. ios-lib and build_ios_restore.sh name their SDK themselves.
+          env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET make ios-lib build/henge-agent.gz build/tl-samples.dmg
           ./tools/build_ios_restore.sh
         basedOnDependencyAnalysis: false
     postBuildScripts:

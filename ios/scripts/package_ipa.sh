@@ -20,6 +20,8 @@ xcodebuild -project Henge.xcodeproj -scheme Henge -configuration Release -sdk ip
     -derivedDataPath "$DD" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > "$DD.buildlog" 2>&1 || {
     # Never package what an older build left behind.
     grep -E "error:|BUILD" "$DD.buildlog" | sort -u
+    echo "==> last 40 lines of $(basename "$DD.buildlog")" >&2
+    tail -40 "$DD.buildlog" >&2
     echo "==> the build failed; nothing packaged" >&2
     exit 1
 }
