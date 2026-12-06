@@ -18,6 +18,9 @@ struct InstallView: View {
     @State private var confirmDeleteDownload: MacOSRelease?
     @State private var pickingDisk = false
     @State private var pickingDownload = false
+    @State private var pickingEverything = false
+    /// Why a picked drive could not be kept, shown instead of leaving the row on this device as if nothing happened.
+    @State private var driveError: String?
     /// The drive picked for this install's disk. nil: this device.
     @State private var installDrive: URL?
     @AppStorage("henge.cpus") private var cpus = 4
@@ -52,11 +55,22 @@ struct InstallView: View {
                 if case .success(let url) = result { installDrive = url }
             }
             .fileImporter(isPresented: $pickingDownload, allowedContentTypes: [.folder]) { result in
-                if case .success(let url) = result {
-                    Installer.downloadDrive = Drive.ref(for: url, file: "Restore images",
-                                                        named: Drive.volumeName(url) ?? url.lastPathComponent)
-                    refresh += 1
+                switch result {
+                case .success(let url): keepDrive(url, everything: false)
+                case .failure(let error): showImportFailure(error)
                 }
+            }
+            .fileImporter(isPresented: $pickingEverything, allowedContentTypes: [.folder]) { result in
+                switch result {
+                case .success(let url): keepDrive(url, everything: true)
+                case .failure(let error): showImportFailure(error)
+                }
+            }
+            .alert("That drive cannot be used", isPresented: Binding(get: { driveError != nil },
+                                                                     set: { if !$0 { driveError = nil } })) {
+                Button("OK", role: .cancel) { driveError = nil }
+            } message: {
+                Text(driveError ?? "")
             }
         }
     }
@@ -144,6 +158,19 @@ struct InstallView: View {
                 destinationRow("Download to", value: Installer.downloadDrive?.name ?? "This \(Device.name)")
             }
             .buttonStyle(.plain)
+            if !bothOnOneDrive {
+                Rectangle().fill(Desk.hairline).frame(height: 0.5)
+                Button { putEverythingOnOneDrive() } label: {
+                    Text(chosenDriveName.map { "Put Everything on \($0)" } ?? "Put Everything on a Drive")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Desk.accentLight)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 17)
+                        .padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
             if installDrive != nil || Installer.downloadDrive != nil {
                 Rectangle().fill(Desk.hairline).frame(height: 0.5)
                 Button {
@@ -163,7 +190,7 @@ struct InstallView: View {
             }
         }
         .deskCard()
-        Text("Only the Mac's disk goes on the drive. Its machine folder, its memory and the restore's own working space stay on this \(Device.name).")
+        Text("The Mac's disk and the download can go on the drive. The Mac's machine folder, its memory and the restore's own working space stay on this \(Device.name).")
             .font(.system(size: 13))
             .foregroundStyle(Desk.dim)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -189,6 +216,44 @@ struct InstallView: View {
                 .buttonStyle(DeskButtonStyle())
                 .padding(.top, 12)
         }
+    }
+
+    /// Puts both destination rows on one drive: the disk straight there, the download in its Restore images folder.
+    private func keepDrive(_ url: URL, everything: Bool) {
+        let name = Drive.volumeName(url) ?? url.lastPathComponent
+        guard let download = Drive.ref(for: url, file: "Restore images", named: name) else {
+            driveError = "Henge could not keep a bookmark for “\(name)”. Keep the drive plugged in, pick it again, and make sure Henge can write to it."
+            return
+        }
+        Installer.downloadDrive = download
+        if everything { installDrive = url }
+        refresh += 1
+    }
+
+    /// One tap when a drive is already chosen for either row: the other row joins it without a second pick.
+    private func putEverythingOnOneDrive() {
+        if let base = installDrive ?? Installer.downloadDrive.flatMap({ Drive.resolve($0) }) {
+            keepDrive(base, everything: true)
+        } else {
+            pickingEverything = true
+        }
+    }
+
+    private func showImportFailure(_ error: Error) {
+        let ns = error as NSError
+        guard !(ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) else { return }
+        driveError = ns.localizedDescription
+    }
+
+    private var chosenDriveName: String? {
+        if let installDrive { return Drive.volumeName(installDrive) ?? installDrive.lastPathComponent }
+        return Installer.downloadDrive?.name
+    }
+
+    private var bothOnOneDrive: Bool {
+        guard let installDrive, let download = Installer.downloadDrive,
+              let base = Drive.resolve(download) else { return false }
+        return Drive.sameDrive(installDrive, base)
     }
 
     /// What the install needs where, in the same numbers checkSpace enforces: this device always needs the
