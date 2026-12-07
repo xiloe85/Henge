@@ -157,8 +157,9 @@ final class Installer: NSObject, ObservableObject {
         return Int64(size)
     }
 
-    /// The drive the macOS download goes to. nil: this device. Changing it does not move a download
-    /// already made: the new one starts from nothing there.
+    /// The drive the macOS download goes to. nil: this device. Changing it does not move a download already
+    /// made (downloadedImage() still finds a whole one on this device and uses it); a new one starts in the new
+    /// folder.
     nonisolated static var downloadDrive: DriveRef? {
         get {
             guard let data = UserDefaults.standard.data(forKey: downloadDriveKey) else { return nil }
@@ -194,12 +195,18 @@ final class Installer: NSObject, ObservableObject {
     /// the 4 GB install() gives the restore. 10 GB keeps both from fighting a full phone.
     static let restoreRoom: Int64 = 10 << 30
 
-    /// Builds up to v0.3.0-drive.2 kept only the download's drive, so after updating a user who had
-    /// chosen a drive found "Install on: this iPhone" again and the check asked for the Mac's whole disk.
-    /// Adopt that drive for the disk once, at launch; the disk row writes its own from then on.
-    nonisolated static func adoptLegacyDownloadDrive() {
-        guard installDrive == nil, let download = downloadDrive else { return }
-        installDrive = DriveRef(bookmark: download.bookmark, name: download.name, path: download.path, file: nil)
+    /// Builds up to v0.3.0-drive.2 kept only the download's drive, so after updating, a user who had chosen a
+    /// drive found "Install on: this iPhone" again and the check asked for the Mac's whole disk. Builds up to
+    /// v0.3.0-drive.3 could keep the drive for the disk and leave the download on the phone, which sent the next
+    /// download there. Each destination is filled from the other once, at launch; the rows write their own after
+    /// that. Nothing downloaded is lost by it: downloadedImage() still finds a whole image on this device.
+    nonisolated static func adoptSavedDrives() {
+        if installDrive == nil, let download = downloadDrive {
+            installDrive = DriveRef(bookmark: download.bookmark, name: download.name, path: download.path, file: nil)
+        }
+        if downloadDrive == nil, let disk = installDrive {
+            downloadDrive = DriveRef(bookmark: disk.bookmark, name: disk.name, path: disk.path, file: "Restore images")
+        }
     }
 
     /// Checks a folder the user picked before anything relies on it: resolves it, opens its scope, makes the
@@ -227,12 +234,17 @@ final class Installer: NSObject, ObservableObject {
         return nil
     }
 
-    /// Where a run puts things, for the progress screen. The restore's working space is the one thing that always
-    /// stays on this device, and saying so is what makes the space the phone needs make sense.
-    static func placeText(disk: String?, download: String?) -> String {
+    /// Where a run puts things, for the progress screen. A whole image downloaded before the drive was picked is
+    /// used from where it lies, so the screen says that rather than promising a download that will not happen. The
+    /// restore's working space is the one thing that always stays on this device, and saying so is what makes the
+    /// space the phone needs make sense.
+    static func placeText(disk: String?, download: String?, usesDownloadedCopy: Bool = false) -> String {
         let phone = "this \(Device.name)"
         let line: String
-        if let disk, let download {
+        if usesDownloadedCopy {
+            line = "The copy of macOS already on \(phone) is used"
+                + (disk.map { "; the Mac's disk goes to \($0)" } ?? "; the Mac's disk stays on \(phone)") + "."
+        } else if let disk, let download {
             line = disk == download ? "The download and the Mac's disk go to \(disk)."
                                     : "The download goes to \(download); the Mac's disk to \(disk)."
         } else if let disk {
@@ -240,8 +252,9 @@ final class Installer: NSObject, ObservableObject {
         } else if let download {
             line = "The download goes to \(download); the Mac's disk stays on \(phone)."
         } else {
-            return "The download and the Mac's disk stay on \(phone)."
+            line = "The download and the Mac's disk stay on \(phone)."
         }
+        guard disk != nil || download != nil else { return line }
         return line + " The restore's working space stays on \(phone)."
     }
 
@@ -354,7 +367,8 @@ final class Installer: NSObject, ObservableObject {
                     throw message("The drive the download goes to is not connected. Plug it in, or set Download to this \(Device.name).")
                 }
                 HengeLog.log("install", "disk: \(diskLease?.base.path ?? "this \(Device.name)"); download: \(downloadLease?.base.path ?? "this \(Device.name)")")
-                place = Self.placeText(disk: diskDrive?.name, download: Self.downloadDrive?.name)
+                place = Self.placeText(disk: diskDrive?.name, download: Self.downloadDrive?.name,
+                                       usesDownloadedCopy: Self.imageIsOnPhone(release))
                 try checkSpace(release, diskTo: diskLease?.base, downloadTo: downloadLease?.base)
                 let rom = try await BootROM.file() // before the long download, so a problem shows up at once
                 HengeLog.log("install", "boot ROM ready")

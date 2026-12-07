@@ -226,28 +226,28 @@ struct InstallView: View {
         }
     }
 
+    /// A bookmark for the picked folder, after checking Henge can write where the install will write: the folder
+    /// an install makes inside it. nil, with the reason on screen, when it cannot.
+    private func kept(_ url: URL, file: String?, named name: String) -> DriveRef? {
+        guard let ref = Drive.ref(for: url, file: file, named: name) else {
+            driveError = bookmarkFailure(name)
+            return nil
+        }
+        if let why = Installer.checkDrive(ref, folders: [file ?? "Henge"]) {
+            driveError = why
+            return nil
+        }
+        return ref
+    }
+
     /// The disk's drive. The Mac's disk goes there, and so does the download: a pick is the whole destination,
     /// and leaving the download on the phone because some earlier image was there is how "Download to" came to
     /// disagree with the row the user tapped. A download that already has a working drive of its own keeps it.
     private func keepDisk(_ url: URL, named name: String) {
-        guard let disk = Drive.ref(for: url, named: name) else {
-            driveError = bookmarkFailure(name)
-            return
-        }
-        if let why = Installer.checkDrive(disk, folders: ["Henge"]) {
-            driveError = why
-            return
-        }
+        guard let disk = kept(url, file: nil, named: name) else { return }
         var download: DriveRef?
         if !downloadIsOnAnotherDrive(url) {
-            guard let ref = Drive.ref(for: url, file: "Restore images", named: name) else {
-                driveError = bookmarkFailure(name)
-                return
-            }
-            if let why = Installer.checkDrive(ref, folders: ["Restore images"]) {
-                driveError = why
-                return
-            }
+            guard let ref = kept(url, file: "Restore images", named: name) else { return }
             download = ref
         }
         Installer.installDrive = disk
@@ -260,24 +260,10 @@ struct InstallView: View {
     /// The download's drive. The download goes there, and the Mac's disk follows unless it already has a drive
     /// that works: a pick meant for the download must not pull a Mac's disk off another drive.
     private func keepDrive(_ url: URL, named name: String, everything: Bool) {
-        guard let download = Drive.ref(for: url, file: "Restore images", named: name) else {
-            driveError = bookmarkFailure(name)
-            return
-        }
-        if let why = Installer.checkDrive(download, folders: ["Restore images"]) {
-            driveError = why
-            return
-        }
+        guard let download = kept(url, file: "Restore images", named: name) else { return }
         var disk: DriveRef?
         if everything || !installDriveWorks {
-            guard let ref = Drive.ref(for: url, named: name) else {
-                driveError = bookmarkFailure(name)
-                return
-            }
-            if let why = Installer.checkDrive(ref, folders: ["Henge"]) {
-                driveError = why
-                return
-            }
+            guard let ref = kept(url, file: nil, named: name) else { return }
             disk = ref
         }
         if let disk { Installer.installDrive = disk }
