@@ -16,9 +16,11 @@ struct InstallView: View {
     @State private var stageStarted = Date()
     @State private var stageSeen = -1
     @State private var confirmDeleteDownload: MacOSRelease?
-    @State private var pickingDisk = false
-    @State private var pickingDownload = false
-    @State private var pickingEverything = false
+    /// What the folder picker is open for. One picker, not three: three fileImporters on one view is a known
+    /// way for a tap to open a picker whose answer is then dropped.
+    private enum Pick { case disk, download, everything }
+    @State private var pickTarget: Pick = .disk
+    @State private var picking = false
     /// Why a picked drive could not be kept, shown instead of leaving the row on this device as if nothing happened.
     @State private var driveError: String?
     /// The drive picked for this install's disk (nil: this device). It is kept in Installer, so quitting
@@ -52,21 +54,9 @@ struct InstallView: View {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
             }
-            .fileImporter(isPresented: $pickingDisk, allowedContentTypes: [.folder]) { result in
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 switch result {
-                case .success(let url): keepDisk(url)
-                case .failure(let error): showImportFailure(error)
-                }
-            }
-            .fileImporter(isPresented: $pickingDownload, allowedContentTypes: [.folder]) { result in
-                switch result {
-                case .success(let url): keepDrive(url, everything: false)
-                case .failure(let error): showImportFailure(error)
-                }
-            }
-            .fileImporter(isPresented: $pickingEverything, allowedContentTypes: [.folder]) { result in
-                switch result {
-                case .success(let url): keepDrive(url, everything: true)
+                case .success(let url): picked(url, for: pickTarget)
                 case .failure(let error): showImportFailure(error)
                 }
             }
@@ -88,7 +78,7 @@ struct InstallView: View {
                 HStack(spacing: 0) {
                     Button { release = r } label: { versionRow(r) }
                         .buttonStyle(.plain)
-                    if (Installer.haveImage(r) || Installer.partSize(r) != nil) && !installer.busy { // restore images are 15-25 GB: deleting one should be easy to find
+                    if downloaded(r) && !installer.busy { // restore images are 15-25 GB: deleting one should be easy to find
                         Button { confirmDeleteDownload = r } label: {
                             Image(systemName: "trash")
                                 .font(.system(size: 15, weight: .medium))
@@ -102,7 +92,7 @@ struct InstallView: View {
                     }
                 }
                     .contextMenu {
-                        if Installer.haveImage(r) || Installer.partSize(r) != nil {
+                        if downloaded(r) {
                             Button("Delete Download", role: .destructive) { confirmDeleteDownload = r }
                         }
                     }
@@ -153,12 +143,12 @@ struct InstallView: View {
 
         DeskHeading("Destination")
         VStack(spacing: 0) {
-            Button { pickingDisk = true } label: {
+            Button { startPick(.disk) } label: {
                 destinationRow("Install on", value: installDrive?.name ?? "This \(Device.name)")
             }
             .buttonStyle(.plain)
             Rectangle().fill(Desk.hairline).frame(height: 0.5)
-            Button { pickingDownload = true } label: {
+            Button { startPick(.download) } label: {
                 destinationRow("Download to", value: Installer.downloadDrive?.name ?? "This \(Device.name)")
             }
             .buttonStyle(.plain)
@@ -222,44 +212,97 @@ struct InstallView: View {
         }
     }
 
-    /// The disk's drive. The first drive picked for either row takes the download too, so choosing a
-    /// drive for the Mac means everything goes there, unless the download was given one before.
-    private func keepDisk(_ url: URL) {
+    private func startPick(_ target: Pick) {
+        pickTarget = target
+        picking = true
+    }
+
+    private func picked(_ url: URL, for target: Pick) {
         let name = Drive.volumeName(url) ?? url.lastPathComponent
+        switch target {
+        case .disk: keepDisk(url, named: name)
+        case .download: keepDrive(url, named: name, everything: false)
+        case .everything: keepDrive(url, named: name, everything: true)
+        }
+    }
+
+    /// The disk's drive. The Mac's disk goes there, and so does the download: a pick is the whole destination,
+    /// and leaving the download on the phone because some earlier image was there is how "Download to" came to
+    /// disagree with the row the user tapped. A download that already has a working drive of its own keeps it.
+    private func keepDisk(_ url: URL, named name: String) {
         guard let disk = Drive.ref(for: url, named: name) else {
             driveError = bookmarkFailure(name)
             return
         }
-        // Only when nothing is downloaded yet: moving the download's folder would hide a whole image
-        // already on the phone and download it again.
-        let downloaded = MacOSRelease.all.contains { Installer.haveImage($0) || Installer.partSize($0) != nil }
-        if Installer.downloadDrive == nil, !downloaded,
-           let download = Drive.ref(for: url, file: "Restore images", named: name) {
-            Installer.downloadDrive = download
+        if let why = Installer.checkDrive(disk, folders: ["Henge"]) {
+            driveError = why
+            return
+        }
+        var download: DriveRef?
+        if !downloadIsOnAnotherDrive(url) {
+            guard let ref = Drive.ref(for: url, file: "Restore images", named: name) else {
+                driveError = bookmarkFailure(name)
+                return
+            }
+            if let why = Installer.checkDrive(ref, folders: ["Restore images"]) {
+                driveError = why
+                return
+            }
+            download = ref
         }
         Installer.installDrive = disk
+        if let download { Installer.downloadDrive = download }
+        let kept = download?.path ?? Installer.downloadDrive?.name ?? "this \(Device.name)"
+        HengeLog.log("install", "picked \(name) for the disk; download: \(kept)")
         refresh += 1
     }
 
-    /// Puts both destination rows on one drive: the disk straight there, the download in its Restore images folder.
-    private func keepDrive(_ url: URL, everything: Bool) {
-        let name = Drive.volumeName(url) ?? url.lastPathComponent
+    /// The download's drive. The download goes there, and the Mac's disk follows unless it already has a drive
+    /// that works: a pick meant for the download must not pull a Mac's disk off another drive.
+    private func keepDrive(_ url: URL, named name: String, everything: Bool) {
         guard let download = Drive.ref(for: url, file: "Restore images", named: name) else {
             driveError = bookmarkFailure(name)
             return
         }
-        // A picked drive takes the disk too unless a working disk drive is already chosen, so a drive
-        // chosen here cannot leave the Mac's disk (and its space) on the phone. A stale bookmark, though,
-        // must not block the re-pick.
-        let takesDisk = everything || !installDriveWorks
-        let disk = takesDisk ? Drive.ref(for: url, named: name) : nil
-        if takesDisk && disk == nil {
-            driveError = bookmarkFailure(name)
+        if let why = Installer.checkDrive(download, folders: ["Restore images"]) {
+            driveError = why
             return
+        }
+        var disk: DriveRef?
+        if everything || !installDriveWorks {
+            guard let ref = Drive.ref(for: url, named: name) else {
+                driveError = bookmarkFailure(name)
+                return
+            }
+            if let why = Installer.checkDrive(ref, folders: ["Henge"]) {
+                driveError = why
+                return
+            }
+            disk = ref
         }
         if let disk { Installer.installDrive = disk }
         Installer.downloadDrive = download
+        HengeLog.log("install", "picked \(name) for the download" + (disk == nil ? "" : " and the disk"))
         refresh += 1
+    }
+
+    /// Whether the download has a drive of its own, reachable now, on another volume: the disk's pick leaves it.
+    private func downloadIsOnAnotherDrive(_ url: URL) -> Bool {
+        guard let base = downloadBase else { return false }
+        return !Drive.sameDrive(base, url)
+    }
+
+    /// The download's drive as it is now: nil when there is none, or when it is away.
+    private var downloadBase: URL? {
+        guard let ref = Installer.downloadDrive, let lease = DriveLease(ref: ref, mustExist: false) else { return nil }
+        defer { lease.release() }
+        return FileManager.default.fileExists(atPath: lease.base.path) ? lease.base : nil
+    }
+
+    /// Whether a release has anything to delete: a whole image or a stopped download, in the chosen folder or
+    /// left on this device by an earlier one.
+    private func downloaded(_ r: MacOSRelease) -> Bool {
+        Installer.haveImage(r) || Installer.partSize(r) != nil || Installer.strayPartSize(r) != nil
     }
 
     private func bookmarkFailure(_ name: String) -> String {
@@ -281,9 +324,9 @@ struct InstallView: View {
             return FileManager.default.fileExists(atPath: lease.base.path) ? lease.base : nil
         }
         if let known {
-            keepDrive(known, everything: true)
+            keepDrive(known, named: Drive.volumeName(known) ?? known.lastPathComponent, everything: true)
         } else {
-            pickingEverything = true
+            startPick(.everything)
         }
     }
 
@@ -349,9 +392,14 @@ struct InstallView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(r.name).font(.system(size: 16, weight: .medium)).foregroundStyle(Desk.text)
                 if let size = Installer.imageSize(r) {
-                    Text("Downloaded, \(ByteText.string(UInt64(size)))").font(.system(size: 13)).foregroundStyle(Desk.good)
+                    Text("Downloaded, \(ByteText.string(UInt64(size)))"
+                         + (Installer.imageIsOnPhone(r) ? ", on this \(Device.name)" : ""))
+                        .font(.system(size: 13)).foregroundStyle(Desk.good)
                 } else if let part = Installer.partSize(r) {
-                    Text("\(ByteText.string(UInt64(part))) of \(ByteText.string(UInt64(r.bytes))) downloaded: goes on from there")
+                    Text("\(ByteText.string(part)) of \(ByteText.string(r.bytes)) downloaded: goes on from there")
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                } else if let stray = Installer.strayPartSize(r) {
+                    Text("\(ByteText.string(stray)) downloaded on this \(Device.name) earlier")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                 } else {
                     Text("\(ByteText.string(UInt64(r.bytes))) download").font(.system(size: 13)).foregroundStyle(Desk.dim)
@@ -400,12 +448,20 @@ struct InstallView: View {
     }
 
     @ViewBuilder private var progress: some View {
-        Text("\(release.name) on this \(Device.name). Keep Henge open.")
-            .font(.system(size: 16))
-            .foregroundStyle(Desk.dim)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 4)
-            .padding(.bottom, 16)
+        VStack(alignment: .leading, spacing: 4) {
+            Text("\(release.name) on this \(Device.name). Keep Henge open.")
+                .font(.system(size: 16))
+                .foregroundStyle(Desk.dim)
+            // Where the download and the disk are actually going: the question this screen kept leaving open.
+            if !installer.place.isEmpty {
+                Text(installer.place)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Desk.faint)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 4)
+        .padding(.bottom, 16)
 
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             VStack(alignment: .leading, spacing: 0) {

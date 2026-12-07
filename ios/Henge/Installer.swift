@@ -69,6 +69,8 @@ final class Installer: NSObject, ObservableObject {
     @Published private(set) var step: Int = 0
     @Published private(set) var stepProgress: Double = 0
     @Published private(set) var machineName = ""
+    /// Where this run is putting the download and the Mac's disk, for the progress screen.
+    @Published private(set) var place = ""
 
     /* Background time, so a moment out of the foreground (a notification, iPhone Mirroring reconnecting)
        does not suspend the restore at once; iOS gives about 30 s. */
@@ -91,35 +93,68 @@ final class Installer: NSObject, ObservableObject {
     }
     nonisolated static func imagePath(_ r: MacOSRelease) -> URL { imageDirectory.appendingPathComponent("\(r.id).ipsw") }
 
-    /// The size of the image on this iPhone, if a whole one is there (the listed sizes are rounded).
-    static func imageSize(_ r: MacOSRelease) -> Int64? {
+    /// This device's own Restore images folder: where a download went before a drive was picked for it.
+    nonisolated static var phoneImageDirectory: URL { Machines.root.appendingPathComponent("Restore images", isDirectory: true) }
+
+    /// A whole image for `r` and where it is: the chosen download folder first, then this device's, so that
+    /// picking a drive cannot hide a 12-24 GB download made earlier and start it again. nil when there is none
+    /// (the listed sizes are rounded), or when the drive holding it is away.
+    static func downloadedImage(_ r: MacOSRelease) -> (url: URL, bytes: Int64)? {
         // The drive's folder need not exist yet: no folder, no download.
         let lease = downloadDrive.flatMap { DriveLease(ref: $0, mustExist: false) }
         defer { lease?.release() }
         if downloadDrive != nil && lease == nil { return nil }
-        let values = try? imagePath(r).resourceValues(forKeys: [.fileSizeKey])
-        guard let size = values?.fileSize, Int64(size) > r.bytes / 2 else { return nil }
-        return Int64(size)
+        let here = imagePath(r)
+        if let bytes = fileSize(here), bytes > r.bytes / 2 { return (here, bytes) }
+        guard downloadDrive != nil else { return nil }
+        let phone = phoneImageDirectory.appendingPathComponent("\(r.id).ipsw")
+        if let bytes = fileSize(phone), bytes > r.bytes / 2 { return (phone, bytes) }
+        return nil
     }
 
-    static func haveImage(_ r: MacOSRelease) -> Bool { imageSize(r) != nil }
+    static func imageSize(_ r: MacOSRelease) -> Int64? { downloadedImage(r)?.bytes }
+
+    static func haveImage(_ r: MacOSRelease) -> Bool { downloadedImage(r) != nil }
+
+    /// Whether the image an install would use is on this device even though the download goes to a drive.
+    static func imageIsOnPhone(_ r: MacOSRelease) -> Bool {
+        guard downloadDrive != nil, let image = downloadedImage(r) else { return false }
+        return image.url.deletingLastPathComponent().standardizedFileURL == phoneImageDirectory.standardizedFileURL
+    }
 
     static func deleteImage(_ r: MacOSRelease) {
         let lease = downloadDrive.flatMap { DriveLease(ref: $0, mustExist: false) }
         defer { lease?.release() }
-        if downloadDrive != nil && lease == nil { return }
-        try? FileManager.default.removeItem(at: imagePath(r))
-        try? FileManager.default.removeItem(at: partPath(r))
+        if downloadDrive == nil || lease != nil {
+            try? FileManager.default.removeItem(at: imagePath(r))
+            try? FileManager.default.removeItem(at: partPath(r))
+        }
+        // A copy this device downloaded before a drive was picked for the download.
+        try? FileManager.default.removeItem(at: phoneImageDirectory.appendingPathComponent("\(r.id).ipsw"))
+        try? FileManager.default.removeItem(at: phoneImageDirectory.appendingPathComponent("\(r.id).ipsw.part"))
     }
-    /// Where a download in progress (or stopped partway) is kept.
+    /// Where a download in progress (or stopped partway) is kept: the chosen folder, always.
     nonisolated static func partPath(_ r: MacOSRelease) -> URL { imageDirectory.appendingPathComponent("\(r.id).ipsw.part") }
-    /// Bytes of a download that stopped partway, or nil.
+    /// Bytes of a download that stopped partway in the chosen folder, or nil.
     static func partSize(_ r: MacOSRelease) -> Int64? {
         let lease = downloadDrive.flatMap { DriveLease(ref: $0, mustExist: false) }
         defer { lease?.release() }
         if downloadDrive != nil && lease == nil { return nil }
         let n = RangedDownload.size(of: partPath(r))
         return n > 0 ? n : nil
+    }
+
+    /// Bytes of a stopped download left on this device by an earlier choice of destination. It is not in the
+    /// folder downloads go to now, so it is never continued, but it takes real space until it is deleted.
+    static func strayPartSize(_ r: MacOSRelease) -> Int64? {
+        guard downloadDrive != nil else { return nil }
+        let n = RangedDownload.size(of: phoneImageDirectory.appendingPathComponent("\(r.id).ipsw.part"))
+        return n > 0 ? n : nil
+    }
+
+    private static func fileSize(_ url: URL) -> Int64? {
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return nil }
+        return Int64(size)
     }
 
     /// The drive the macOS download goes to. nil: this device. Changing it does not move a download
@@ -165,6 +200,49 @@ final class Installer: NSObject, ObservableObject {
     nonisolated static func adoptLegacyDownloadDrive() {
         guard installDrive == nil, let download = downloadDrive else { return }
         installDrive = DriveRef(bookmark: download.bookmark, name: download.name, path: download.path, file: nil)
+    }
+
+    /// Checks a folder the user picked before anything relies on it: resolves it, opens its scope, makes the
+    /// folders an install puts there and writes a small file. A drive Henge cannot write to then says so when it
+    /// is picked, instead of the row going back to where it was as if nothing happened. nil when it is fine.
+    nonisolated static func checkDrive(_ ref: DriveRef, folders: [String]) -> String? {
+        guard let lease = DriveLease(ref: ref, mustExist: false) else {
+            return "Henge cannot reach that folder. Keep the drive plugged in, and pick it again."
+        }
+        defer { lease.release() }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: lease.base.path) else {
+            return "That drive is not connected. Plug it in, and pick it again."
+        }
+        do {
+            for folder in folders {
+                try fm.createDirectory(at: lease.base.appendingPathComponent(folder), withIntermediateDirectories: true)
+            }
+            let probe = lease.base.appendingPathComponent(".henge-write-test")
+            try Data([0]).write(to: probe)
+            try fm.removeItem(at: probe)
+        } catch {
+            return "Henge cannot write to “\(ref.name)”: \(error.localizedDescription)"
+        }
+        return nil
+    }
+
+    /// Where a run puts things, for the progress screen. The restore's working space is the one thing that always
+    /// stays on this device, and saying so is what makes the space the phone needs make sense.
+    static func placeText(disk: String?, download: String?) -> String {
+        let phone = "this \(Device.name)"
+        let line: String
+        if let disk, let download {
+            line = disk == download ? "The download and the Mac's disk go to \(disk)."
+                                    : "The download goes to \(download); the Mac's disk to \(disk)."
+        } else if let disk {
+            line = "The Mac's disk goes to \(disk); the download stays on \(phone)."
+        } else if let download {
+            line = "The download goes to \(download); the Mac's disk stays on \(phone)."
+        } else {
+            return "The download and the Mac's disk stay on \(phone)."
+        }
+        return line + " The restore's working space stays on \(phone)."
     }
 
     /// Bytes of the restore image still to come, wherever it is going: none once a whole one is there.
@@ -236,7 +314,7 @@ final class Installer: NSObject, ObservableObject {
                          download: elsewhere, bothOnOneDrive: both, needs: needs)
     }
 
-    func reset() { if !busy { phase = .idle } }
+    func reset() { if !busy { phase = .idle; place = "" } }
 
     private func endGrace() {
         guard grace != .invalid else { return }
@@ -276,6 +354,7 @@ final class Installer: NSObject, ObservableObject {
                     throw message("The drive the download goes to is not connected. Plug it in, or set Download to this \(Device.name).")
                 }
                 HengeLog.log("install", "disk: \(diskLease?.base.path ?? "this \(Device.name)"); download: \(downloadLease?.base.path ?? "this \(Device.name)")")
+                place = Self.placeText(disk: diskDrive?.name, download: Self.downloadDrive?.name)
                 try checkSpace(release, diskTo: diskLease?.base, downloadTo: downloadLease?.base)
                 let rom = try await BootROM.file() // before the long download, so a problem shows up at once
                 HengeLog.log("install", "boot ROM ready")
@@ -307,6 +386,10 @@ final class Installer: NSObject, ObservableObject {
 
     private func checkSpace(_ r: MacOSRelease, diskTo: URL?, downloadTo: URL?) throws {
         let plan = Self.plan(r, diskTo: diskTo, downloadTo: downloadTo, downloadName: Self.downloadDrive?.name)
+        // The figures the check enforces, in the log: a report about the wrong number can be read against them.
+        let needs = plan.needs.map { "\(ByteText.string($0.bytes)) on \($0.name) (\($0.what))" }.joined(separator: ", ")
+        HengeLog.log("install", "space: \(ByteText.string(plan.phone)) free on this \(Device.name) for \(plan.phoneWhat)"
+                     + (needs.isEmpty ? "" : "; " + needs))
         let phoneFree = Drive.freeSpace(URL(fileURLWithPath: NSHomeDirectory()))
         if phoneFree > 0 && phoneFree < plan.phone {
             throw message("This install needs about \(ByteText.string(UInt64(plan.phone))) free on this \(Device.name) for \(plan.phoneWhat); it has \(ByteText.string(UInt64(phoneFree)))."
@@ -332,12 +415,13 @@ final class Installer: NSObject, ObservableObject {
 
     private func download(_ r: MacOSRelease) async throws -> URL {
         let dest = Self.imagePath(r)
+        if let image = Self.downloadedImage(r) {
+            // Wherever it is: one downloaded before a drive was picked is used from where it lies, not fetched again.
+            HengeLog.log("install", "using the downloaded \(r.name) at \(image.url.path)")
+            return image.url
+        }
         try FileManager.default.createDirectory(at: Self.imageDirectory, withIntermediateDirectories: true)
         Machines.excludeFromBackup(Self.imageDirectory)
-        if Self.haveImage(r) {
-            HengeLog.log("install", "using the downloaded \(r.name)")
-            return dest
-        }
         phase = .downloading
         // Into a .part file next to where it ends up: an interrupted download (no network, Henge closed or killed)
         // goes on from where it stopped next time, and Install's trash button deletes a partial one too (#58).
@@ -357,6 +441,7 @@ final class Installer: NSObject, ObservableObject {
                 try await d.run()
                 try? FileManager.default.removeItem(at: dest)
                 try FileManager.default.moveItem(at: part, to: dest)
+                HengeLog.log("install", "downloaded \(r.name) to \(dest.path) (\(ByteText.string(Self.fileSize(dest) ?? 0)))")
                 return dest
             } catch {
                 if Task.isCancelled || attempt == 20 { throw error }
