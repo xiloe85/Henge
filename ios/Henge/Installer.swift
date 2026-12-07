@@ -139,7 +139,7 @@ final class Installer: NSObject, ObservableObject {
     }
 
     /// The drive the Mac's disk goes to. nil: this device. The bookmark is the picked folder's; the disk
-    /// inside it gets a bookmark of its own in prepare().
+    /// inside it is a path relative to it.
     nonisolated static var installDrive: DriveRef? {
         get {
             guard let data = UserDefaults.standard.data(forKey: installDriveKey) else { return nil }
@@ -158,6 +158,14 @@ final class Installer: NSObject, ObservableObject {
     /// idevicerestore's and usbmuxd's cache (host/install.c), a few GB, and the guest's memory file, up to
     /// the 4 GB install() gives the restore. 10 GB keeps both from fighting a full phone.
     static let restoreRoom: Int64 = 10 << 30
+
+    /// Builds up to v0.3.0-drive.2 kept only the download's drive, so after updating a user who had
+    /// chosen a drive found "Install on: this iPhone" again and the check asked for the Mac's whole disk.
+    /// Adopt that drive for the disk once, at launch; the disk row writes its own from then on.
+    nonisolated static func adoptLegacyDownloadDrive() {
+        guard installDrive == nil, let download = downloadDrive else { return }
+        installDrive = DriveRef(bookmark: download.bookmark, name: download.name, path: download.path, file: nil)
+    }
 
     /// Bytes of the restore image still to come, wherever it is going: none once a whole one is there.
     static func remainingDownload(_ r: MacOSRelease) -> Int64 {
@@ -216,13 +224,13 @@ final class Installer: NSObject, ObservableObject {
                 disk += download
                 what = "the Mac's disk and the download"
             }
-            needs.append(Need(name: Drive.volumeName(diskTo) ?? diskTo.lastPathComponent, bytes: disk, what: what))
+            needs.append(SpacePlan.Need(name: Drive.volumeName(diskTo) ?? diskTo.lastPathComponent, bytes: disk, what: what))
         }
         var elsewhere: Int64 = 0
         if let downloadTo, !both, download > 0 {
             elsewhere = download
-            needs.append(Need(name: downloadName ?? Drive.volumeName(downloadTo) ?? downloadTo.lastPathComponent,
-                              bytes: download, what: "the download"))
+            needs.append(SpacePlan.Need(name: downloadName ?? Drive.volumeName(downloadTo) ?? downloadTo.lastPathComponent,
+                                        bytes: download, what: "the download"))
         }
         return SpacePlan(phone: phone, phoneWhat: phoneWhat, disk: disk, diskSparse: sparse,
                          download: elsewhere, bothOnOneDrive: both, needs: needs)
@@ -263,13 +271,17 @@ final class Installer: NSObject, ObservableObject {
                 if Self.downloadDrive != nil && downloadLease == nil {
                     throw message("The drive the download goes to is not connected. Plug it in, or set Download to this \(Device.name).")
                 }
+                // The Restore images folder may not exist yet; the picked folder must.
+                if let downloadLease, !FileManager.default.fileExists(atPath: downloadLease.base.path) {
+                    throw message("The drive the download goes to is not connected. Plug it in, or set Download to this \(Device.name).")
+                }
                 HengeLog.log("install", "disk: \(diskLease?.base.path ?? "this \(Device.name)"); download: \(downloadLease?.base.path ?? "this \(Device.name)")")
                 try checkSpace(release, diskTo: diskLease?.base, downloadTo: downloadLease?.base)
                 let rom = try await BootROM.file() // before the long download, so a problem shows up at once
                 HengeLog.log("install", "boot ROM ready")
                 let ipsw = try await download(release)
                 phase = .preparing
-                var mac = try prepare(name: name, ramMB: ramMB, rom: rom, diskTo: diskLease?.base)
+                var mac = try prepare(name: name, ramMB: ramMB, rom: rom, diskTo: diskLease?.base, on: diskDrive)
                 mac.osName = release.name
                 made = mac
                 phase = .installing
@@ -358,7 +370,9 @@ final class Installer: NSObject, ObservableObject {
 
     // MARK: The new machine
 
-    private func prepare(name: String, ramMB: Int, rom: URL, diskTo folder: URL?) throws -> VirtualMac {
+    private func prepare(name: String, ramMB: Int, rom: URL, diskTo folder: URL?, on drive: DriveRef?) throws -> VirtualMac {
+        // start() resolves the folder and its bookmark together.
+        guard (folder == nil) == (drive == nil) else { throw message("The drive's folder is missing. Pick the drive again.") }
         // A new machine identity, as VZMacMachineIdentifier makes one: a random ECID.
         let ecid = UInt64.random(in: 1 << 40 ..< 1 << 62)
         var mac = VirtualMac(name: name, ecid: ecid, seed: 0, ramMB: ramMB, diskBytes: 64 << 30)
@@ -385,13 +399,11 @@ final class Installer: NSObject, ObservableObject {
         let h = try FileHandle(forWritingTo: disk)
         try h.truncate(atOffset: UInt64(64) << 30) // sparse: blocks are only used as macOS writes them
         try h.close()
-        if let folder {
-            guard let ref = Drive.ref(for: folder, file: "Henge/\(disk.lastPathComponent)",
-                                      named: Drive.volumeName(folder) ?? folder.lastPathComponent) else {
-                try? fm.removeItem(at: disk)
-                throw message("The drive's bookmark could not be saved. Keep the drive plugged in and try again.")
-            }
-            mac.diskDrive = ref
+        if let drive {
+            // The folder's bookmark with the disk's path inside it: bookmarking the URL resolved from it
+            // would be one more thing that can fail after the 64 GB file is already there.
+            mac.diskDrive = DriveRef(bookmark: drive.bookmark, name: drive.name, path: drive.path,
+                                     file: "Henge/\(disk.lastPathComponent)")
         }
         mac.diskBytes = 64 << 30
         HengeLog.log("install", "new machine \(name): ECID \(ecid), 64 GB disk")

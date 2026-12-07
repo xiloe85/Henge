@@ -247,13 +247,15 @@ struct InstallView: View {
             driveError = "Henge could not keep a bookmark for “\(name)”. Keep the drive plugged in, pick it again, and make sure Henge can write to it."
             return
         }
-        if everything {
-            guard let disk = Drive.ref(for: url, named: name) else {
-                driveError = "Henge could not keep a bookmark for “\(name)”. Keep the drive plugged in, pick it again, and make sure Henge can write to it."
-                return
-            }
-            Installer.installDrive = disk
+        // A picked drive takes the disk too unless one was already picked, so a drive chosen here
+        // cannot leave the Mac's disk (and its space) on the phone.
+        let takesDisk = everything || Installer.installDrive == nil
+        let disk = takesDisk ? Drive.ref(for: url, named: name) : nil
+        if takesDisk && disk == nil {
+            driveError = "Henge could not keep a bookmark for “\(name)”. Keep the drive plugged in, pick it again, and make sure Henge can write to it."
+            return
         }
+        if let disk { Installer.installDrive = disk }
         Installer.downloadDrive = download
         refresh += 1
     }
