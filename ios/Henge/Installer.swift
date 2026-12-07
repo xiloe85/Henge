@@ -126,6 +126,8 @@ final class Installer: NSObject, ObservableObject {
         if downloadDrive == nil || lease != nil {
             try? FileManager.default.removeItem(at: imagePath(r))
             try? FileManager.default.removeItem(at: partPath(r))
+            // A move to the drive that was cut short.
+            try? FileManager.default.removeItem(at: imagePath(r).appendingPathExtension("moving"))
         }
         if downloadDrive != nil { // a copy this device downloaded before a drive was picked for the download
             try? FileManager.default.removeItem(at: phoneImageDirectory.appendingPathComponent("\(r.id).ipsw"))
@@ -509,7 +511,8 @@ final class Installer: NSObject, ObservableObject {
                     done += Int64(chunk.count)
                     if done - reported >= 64 << 20 {
                         reported = done
-                        Task { @MainActor in Installer.shared.received = done }
+                        let progress = done
+                        Task { @MainActor in Installer.shared.received = progress }
                     }
                 }
                 try output.synchronize()
