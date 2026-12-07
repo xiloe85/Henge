@@ -252,8 +252,8 @@ struct InstallView: View {
         }
         Installer.installDrive = disk
         if let download { Installer.downloadDrive = download }
-        let kept = download?.path ?? Installer.downloadDrive?.name ?? "this \(Device.name)"
-        HengeLog.log("install", "picked \(name) for the disk; download: \(kept)")
+        let downloadAt = download?.path ?? Installer.downloadDrive?.name ?? "this \(Device.name)"
+        HengeLog.log("install", "picked \(name) for the disk; download: \(downloadAt)")
         refresh += 1
     }
 
@@ -355,8 +355,16 @@ struct InstallView: View {
         for need in plan.needs { clauses.append("\(size(need.bytes)) on \(need.name) (\(need.what))") }
         let list = clauses.count == 1 ? clauses[0]
             : clauses.dropLast().joined(separator: ", ") + " and " + clauses[clauses.count - 1]
-        return "Needs " + list + ". "
+        // Where the image is, before the button is tapped: a copy left on the phone is used, not downloaded again.
+        return (Installer.imageIsOnPhone(release) ? "Uses the copy of \(release.name) already on this \(Device.name). " : "")
+            + "Needs " + list + ". "
             + (plan.needs.isEmpty ? "Keep Henge open." : "Keep Henge open and the drive plugged in.")
+    }
+
+    /// Whether a whole image is on this device rather than on the drive the download goes to.
+    private func phoneCopy(_ image: URL) -> Bool {
+        Installer.downloadDrive != nil
+            && image.deletingLastPathComponent().standardizedFileURL == Installer.phoneImageDirectory.standardizedFileURL
     }
 
     private func size(_ bytes: Int64) -> String { ByteText.string(UInt64(bytes)) }
@@ -377,9 +385,9 @@ struct InstallView: View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(r.name).font(.system(size: 16, weight: .medium)).foregroundStyle(Desk.text)
-                if let size = Installer.imageSize(r) {
-                    Text("Downloaded, \(ByteText.string(UInt64(size)))"
-                         + (Installer.imageIsOnPhone(r) ? ", on this \(Device.name)" : ""))
+                if let image = Installer.downloadedImage(r) {
+                    Text("Downloaded, \(ByteText.string(image.bytes))"
+                         + (phoneCopy(image.url) ? ", on this \(Device.name)" : ""))
                         .font(.system(size: 13)).foregroundStyle(Desk.good)
                 } else if let part = Installer.partSize(r) {
                     Text("\(ByteText.string(part)) of \(ByteText.string(r.bytes)) downloaded: goes on from there")

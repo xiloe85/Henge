@@ -112,8 +112,6 @@ final class Installer: NSObject, ObservableObject {
         return nil
     }
 
-    static func imageSize(_ r: MacOSRelease) -> Int64? { downloadedImage(r)?.bytes }
-
     static func haveImage(_ r: MacOSRelease) -> Bool { downloadedImage(r) != nil }
 
     /// Whether the image an install would use is on this device even though the download goes to a drive.
@@ -129,9 +127,10 @@ final class Installer: NSObject, ObservableObject {
             try? FileManager.default.removeItem(at: imagePath(r))
             try? FileManager.default.removeItem(at: partPath(r))
         }
-        // A copy this device downloaded before a drive was picked for the download.
-        try? FileManager.default.removeItem(at: phoneImageDirectory.appendingPathComponent("\(r.id).ipsw"))
-        try? FileManager.default.removeItem(at: phoneImageDirectory.appendingPathComponent("\(r.id).ipsw.part"))
+        if downloadDrive != nil { // a copy this device downloaded before a drive was picked for the download
+            try? FileManager.default.removeItem(at: phoneImageDirectory.appendingPathComponent("\(r.id).ipsw"))
+            try? FileManager.default.removeItem(at: phoneImageDirectory.appendingPathComponent("\(r.id).ipsw.part"))
+        }
     }
     /// Where a download in progress (or stopped partway) is kept: the chosen folder, always.
     nonisolated static func partPath(_ r: MacOSRelease) -> URL { imageDirectory.appendingPathComponent("\(r.id).ipsw.part") }
@@ -195,18 +194,24 @@ final class Installer: NSObject, ObservableObject {
     /// the 4 GB install() gives the restore. 10 GB keeps both from fighting a full phone.
     static let restoreRoom: Int64 = 10 << 30
 
+    /// Whether the one-time fill below has run: after it, the two rows are the only thing that moves a
+    /// destination, so a later build that lets the download stay on this device is not undone at launch.
+    private static let destinationsAdoptedKey = "henge.destinations.adopted"
+
     /// Builds up to v0.3.0-drive.2 kept only the download's drive, so after updating, a user who had chosen a
     /// drive found "Install on: this iPhone" again and the check asked for the Mac's whole disk. Builds up to
     /// v0.3.0-drive.3 could keep the drive for the disk and leave the download on the phone, which sent the next
-    /// download there. Each destination is filled from the other once, at launch; the rows write their own after
-    /// that. Nothing downloaded is lost by it: downloadedImage() still finds a whole image on this device.
+    /// download there. Each destination is filled from the other once, at launch. Nothing downloaded is lost by
+    /// it: downloadedImage() still finds a whole image on this device.
     nonisolated static func adoptSavedDrives() {
+        guard !UserDefaults.standard.bool(forKey: destinationsAdoptedKey) else { return }
         if installDrive == nil, let download = downloadDrive {
             installDrive = DriveRef(bookmark: download.bookmark, name: download.name, path: download.path, file: nil)
         }
         if downloadDrive == nil, let disk = installDrive {
             downloadDrive = DriveRef(bookmark: disk.bookmark, name: disk.name, path: disk.path, file: "Restore images")
         }
+        UserDefaults.standard.set(true, forKey: destinationsAdoptedKey)
     }
 
     /// Checks a folder the user picked before anything relies on it: resolves it, opens its scope, makes the
