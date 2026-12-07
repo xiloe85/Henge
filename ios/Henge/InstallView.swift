@@ -322,10 +322,12 @@ struct InstallView: View {
         }
         let plan = Installer.plan(release, diskTo: diskLease?.base, downloadTo: downloadLease?.base,
                                   downloadName: download?.name)
-        var parts = ["This \(Device.name): \(size(plan.phone)) (\(plan.phoneWhat))"]
-        for need in plan.needs { parts.append("\(need.name): \(size(need.bytes)) (\(need.what))") }
-        return (plan.needs.isEmpty ? "Keep Henge open." : "Keep Henge open and the drive plugged in.")
-            + " " + parts.joined(separator: ". ") + "."
+        var clauses = ["\(size(plan.phone)) free on this \(Device.name) (\(plan.phoneWhat))"]
+        for need in plan.needs { clauses.append("\(size(need.bytes)) on \(need.name) (\(need.what))") }
+        let list = clauses.count == 1 ? clauses[0]
+            : clauses.dropLast().joined(separator: ", ") + " and " + clauses[clauses.count - 1]
+        return "Needs " + list + ". "
+            + (plan.needs.isEmpty ? "Keep Henge open." : "Keep Henge open and the drive plugged in.")
     }
 
     private func size(_ bytes: Int64) -> String { ByteText.string(UInt64(bytes)) }
