@@ -227,12 +227,13 @@ struct InstallView: View {
     private func keepDisk(_ url: URL) {
         let name = Drive.volumeName(url) ?? url.lastPathComponent
         guard let disk = Drive.ref(for: url, named: name) else {
-            driveError = "Henge could not keep a bookmark for “\(name)”. Keep the drive plugged in, pick it again, and make sure Henge can write to it."
+            driveError = bookmarkFailure(name)
             return
         }
         // Only when nothing is downloaded yet: moving the download's folder would hide a whole image
         // already on the phone and download it again.
-        if Installer.downloadDrive == nil, !Installer.haveImage(release), Installer.partSize(release) == nil,
+        let downloaded = MacOSRelease.all.contains { Installer.haveImage($0) || Installer.partSize($0) != nil }
+        if Installer.downloadDrive == nil, !downloaded,
            let download = Drive.ref(for: url, file: "Restore images", named: name) {
             Installer.downloadDrive = download
         }
@@ -244,20 +245,32 @@ struct InstallView: View {
     private func keepDrive(_ url: URL, everything: Bool) {
         let name = Drive.volumeName(url) ?? url.lastPathComponent
         guard let download = Drive.ref(for: url, file: "Restore images", named: name) else {
-            driveError = "Henge could not keep a bookmark for “\(name)”. Keep the drive plugged in, pick it again, and make sure Henge can write to it."
+            driveError = bookmarkFailure(name)
             return
         }
-        // A picked drive takes the disk too unless one was already picked, so a drive chosen here
-        // cannot leave the Mac's disk (and its space) on the phone.
-        let takesDisk = everything || Installer.installDrive == nil
+        // A picked drive takes the disk too unless a working disk drive is already chosen, so a drive
+        // chosen here cannot leave the Mac's disk (and its space) on the phone. A stale bookmark, though,
+        // must not block the re-pick.
+        let takesDisk = everything || !installDriveWorks
         let disk = takesDisk ? Drive.ref(for: url, named: name) : nil
         if takesDisk && disk == nil {
-            driveError = "Henge could not keep a bookmark for “\(name)”. Keep the drive plugged in, pick it again, and make sure Henge can write to it."
+            driveError = bookmarkFailure(name)
             return
         }
         if let disk { Installer.installDrive = disk }
         Installer.downloadDrive = download
         refresh += 1
+    }
+
+    private func bookmarkFailure(_ name: String) -> String {
+        "Henge could not keep a bookmark for “\(name)”. Keep the drive plugged in, pick it again, and make sure Henge can write to it."
+    }
+
+    /// Whether the disk's drive is reachable now: a stale bookmark should not block picking the drive again.
+    private var installDriveWorks: Bool {
+        guard let ref = Installer.installDrive, let lease = DriveLease(ref: ref) else { return false }
+        lease.release()
+        return true
     }
 
     /// One tap when a drive is already chosen for either row: the other row joins it without a second pick.
@@ -302,8 +315,10 @@ struct InstallView: View {
         }
         let downloadReady = download == nil
             || (downloadLease.map { FileManager.default.fileExists(atPath: $0.base.path) } ?? false)
-        if (installDrive != nil && diskLease == nil) || !downloadReady {
-            return "The drive is not connected. Plug it in, or tap Keep It All on this \(Device.name) to install from the phone."
+        let diskMissing = installDrive != nil && diskLease == nil
+        if diskMissing || !downloadReady {
+            let name = diskMissing ? (installDrive?.name ?? "The drive") : (download?.name ?? "The drive")
+            return "\(name) is not connected. Plug it in, or tap Keep It All on this \(Device.name) to install from the phone."
         }
         let plan = Installer.plan(release, diskTo: diskLease?.base, downloadTo: downloadLease?.base,
                                   downloadName: download?.name)
