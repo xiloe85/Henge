@@ -355,9 +355,12 @@ struct InstallView: View {
         for need in plan.needs { clauses.append("\(size(need.bytes)) on \(need.name) (\(need.what))") }
         let list = clauses.count == 1 ? clauses[0]
             : clauses.dropLast().joined(separator: ", ") + " and " + clauses[clauses.count - 1]
-        // Where the image is, before the button is tapped: a copy left on the phone is used, not downloaded again.
-        return (Installer.imageIsOnPhone(release) ? "Uses the copy of \(release.name) already on this \(Device.name). " : "")
-            + "Needs " + list + ". "
+        // Where the image is, before the button is tapped: a copy left on the phone is moved to the drive, not
+        // downloaded again.
+        let copy = Installer.imageIsOnPhone(release)
+            ? "Moves the copy of \(release.name) on this \(Device.name) to \(Installer.downloadDrive?.name ?? "the drive"). "
+            : ""
+        return copy + "Needs " + list + ". "
             + (plan.needs.isEmpty ? "Keep Henge open." : "Keep Henge open and the drive plugged in.")
     }
 

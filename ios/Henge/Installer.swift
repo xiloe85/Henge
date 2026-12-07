@@ -247,7 +247,8 @@ final class Installer: NSObject, ObservableObject {
         let phone = "this \(Device.name)"
         let line: String
         if usesDownloadedCopy {
-            line = "The copy of macOS already on \(phone) is used"
+            line = (download.map { "The copy of macOS already on \(phone) moves to \($0)" }
+                    ?? "The copy of macOS already on \(phone) is used")
                 + (disk.map { "; the Mac's disk goes to \($0)" } ?? "; the Mac's disk stays on \(phone)") + "."
         } else if let disk, let download {
             line = disk == download ? "The download and the Mac's disk go to \(disk)."
@@ -263,9 +264,13 @@ final class Installer: NSObject, ObservableObject {
         return line + " The restore's working space stays on \(phone)."
     }
 
-    /// Bytes of the restore image still to come, wherever it is going: none once a whole one is there.
+    /// Bytes of the restore image the destination still has to receive: none once a whole one is there.
     static func remainingDownload(_ r: MacOSRelease) -> Int64 {
-        haveImage(r) ? 0 : max(r.bytes - (partSize(r) ?? 0), 0)
+        if let image = downloadedImage(r) {
+            // A whole image on this device still has to be written to the drive it was picked for.
+            return imageIsOnPhone(r) ? image.bytes : 0
+        }
+        return max(r.bytes - (partSize(r) ?? 0), 0)
     }
 
     /// Free space the drive needs for the disk: ~26 GB on APFS, the whole 64 GB where holes are not kept.
@@ -435,7 +440,18 @@ final class Installer: NSObject, ObservableObject {
     private func download(_ r: MacOSRelease) async throws -> URL {
         let dest = Self.imagePath(r)
         if let image = Self.downloadedImage(r) {
-            // Wherever it is: one downloaded before a drive was picked is used from where it lies, not fetched again.
+            // A whole image downloaded before the drive was picked belongs on the drive, not left on the phone for
+            // the user to find again. A move that fails leaves it here and this uses it, rather than re-fetching.
+            if Self.downloadDrive != nil, Self.imageIsOnPhone(r) {
+                try FileManager.default.createDirectory(at: Self.imageDirectory, withIntermediateDirectories: true)
+                phase = .downloading
+                received = 0
+                expected = image.bytes
+                if await moveImage(image.url, to: dest, bytes: image.bytes) {
+                    HengeLog.log("install", "moved \(r.name) to \(dest.path)")
+                    return dest
+                }
+            }
             HengeLog.log("install", "using the downloaded \(r.name) at \(image.url.path)")
             return image.url
         }
@@ -471,6 +487,46 @@ final class Installer: NSObject, ObservableObject {
         throw message("The download kept failing.")
     }
 
+
+    /// Copies a whole image downloaded before the drive was picked onto the drive. Beside its destination until it
+    /// is whole, so a copy cut short is never mistaken for the image, and the phone's copy goes only after that: a
+    /// copy that fails leaves it alone.
+    private func moveImage(_ source: URL, to dest: URL, bytes: Int64) async -> Bool {
+        let fm = FileManager.default
+        let partial = dest.appendingPathExtension("moving")
+        try? fm.removeItem(at: partial)
+        do {
+            try await Task.detached(priority: .utility) {
+                let input = try FileHandle(forReadingFrom: source)
+                defer { try? input.close() }
+                guard FileManager.default.createFile(atPath: partial.path, contents: nil),
+                      let output = try? FileHandle(forWritingTo: partial) else { throw CocoaError(.fileWriteUnknown) }
+                defer { try? output.close() }
+                var done: Int64 = 0
+                var reported: Int64 = 0
+                while let chunk = try input.read(upToCount: 8 << 20), !chunk.isEmpty {
+                    try output.write(contentsOf: chunk)
+                    done += Int64(chunk.count)
+                    if done - reported >= 64 << 20 {
+                        reported = done
+                        Task { @MainActor in Installer.shared.received = done }
+                    }
+                }
+                try output.synchronize()
+            }.value
+            let copied = ((try? fm.attributesOfItem(atPath: partial.path)[.size]) as? NSNumber)?.int64Value ?? -1
+            guard copied == bytes else { throw CocoaError(.fileWriteUnknown) }
+            try? fm.removeItem(at: dest)
+            try fm.moveItem(at: partial, to: dest)
+            try? fm.removeItem(at: source)
+            received = bytes
+            return true
+        } catch {
+            try? fm.removeItem(at: partial)
+            HengeLog.log("install", "moving \(source.lastPathComponent) to the drive failed: \(error.localizedDescription)")
+            return false
+        }
+    }
 
     // MARK: The new machine
 
