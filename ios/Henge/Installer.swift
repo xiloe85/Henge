@@ -41,6 +41,11 @@ struct MacOSRelease: Identifiable, Hashable {
 /// The drive the macOS download goes to, kept across launches (nil: this device).
 private let downloadDriveKey = "henge.download.drive"
 
+/// The drive the Mac's disk goes to, kept across launches too (nil: this device). A choice that only
+/// lived in the Install view was lost when Henge was reopened, and the install then asked the phone
+/// for the whole disk again.
+private let installDriveKey = "henge.install.drive"
+
 /// Downloads a restore image and installs it on a new virtual Mac, on the
 /// iPhone: the machine boots its ROM in DFU mode and the restore runs over its
 /// USB port, as Virtualization.framework's installer does on a Mac.
@@ -133,23 +138,95 @@ final class Installer: NSObject, ObservableObject {
         }
     }
 
+    /// The drive the Mac's disk goes to. nil: this device. The bookmark is the picked folder's; the disk
+    /// inside it gets a bookmark of its own in prepare().
+    nonisolated static var installDrive: DriveRef? {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: installDriveKey) else { return nil }
+            return try? JSONDecoder().decode(DriveRef.self, from: data)
+        }
+        set {
+            if let newValue, let data = try? JSONEncoder().encode(newValue) {
+                UserDefaults.standard.set(data, forKey: installDriveKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: installDriveKey)
+            }
+        }
+    }
+
     /// What a restore needs on this device when its disk is on a drive: its work directory, which is also
     /// idevicerestore's and usbmuxd's cache (host/install.c), a few GB, and the guest's memory file, up to
     /// the 4 GB install() gives the restore. 10 GB keeps both from fighting a full phone.
     static let restoreRoom: Int64 = 10 << 30
 
-    /// Free space an install takes on this device: the new Mac's disk and the download, unless they are
-    /// on a drive.
-    static func spaceNeeded(_ r: MacOSRelease, diskOnDrive: Bool = false) -> Int64 {
-        let download = downloadDrive == nil && !haveImage(r) ? max(r.bytes - (partSize(r) ?? 0), 0) : 0
-        return download + (diskOnDrive ? restoreRoom : r.macBytes)
+    /// Bytes of the restore image still to come, wherever it is going: none once a whole one is there.
+    static func remainingDownload(_ r: MacOSRelease) -> Int64 {
+        haveImage(r) ? 0 : max(r.bytes - (partSize(r) ?? 0), 0)
     }
 
     /// Free space the drive needs for the disk: ~26 GB on APFS, the whole 64 GB where holes are not kept.
     static func driveSpaceNeeded(_ r: MacOSRelease, sparse: Bool) -> Int64 { sparse ? r.macBytes : 64 << 30 }
 
-    /// Free space the drive needs for the download, when it goes there.
-    static func downloadSpaceNeeded(_ r: MacOSRelease) -> Int64 { haveImage(r) ? 0 : max(r.bytes - (partSize(r) ?? 0), 0) }
+    /// Where an install puts things and how much room each place needs. The note under the Install button
+    /// and the check before it starts both read this, so they cannot disagree: a Mac whose disk is on a
+    /// drive is never charged to the phone for that disk.
+    struct SpacePlan: Equatable {
+        struct Need: Equatable {
+            /// The volume's name, for the note.
+            var name: String
+            var bytes: Int64
+            /// "the Mac's disk", "the download", or "the Mac's disk and the download".
+            var what: String
+        }
+        /// Free space this iPhone needs, and what it is for.
+        var phone: Int64
+        var phoneWhat: String
+        /// What the drive holding the disk needs (0 when the disk is on the phone).
+        var disk: Int64
+        /// Whether the disk's drive keeps sparse files; if not, the disk takes its whole 64 GB.
+        var diskSparse: Bool
+        /// What a drive of its own needs for the download (0 when the download is with the disk or on the phone).
+        var download: Int64
+        /// The disk and the download share one drive: one budget for both.
+        var bothOnOneDrive: Bool
+        /// One line per place, in the order the destinations are shown.
+        var needs: [Need]
+    }
+
+    /// - diskTo: the folder picked for the Mac's disk, nil for this device.
+    /// - downloadTo: the folder picked for the restore image, nil for this device.
+    static func plan(_ r: MacOSRelease, diskTo: URL?, downloadTo: URL?, downloadName: String? = nil) -> SpacePlan {
+        let download = remainingDownload(r)
+        var both = false
+        if let diskTo, let downloadTo { both = Drive.sameDrive(diskTo, downloadTo) }
+        var phone = diskTo == nil ? r.macBytes : restoreRoom
+        var phoneWhat = diskTo == nil ? "the Mac's disk" : "the restore's working space"
+        if downloadTo == nil && download > 0 {
+            phone += download
+            phoneWhat = diskTo == nil ? "the Mac's disk and the download" : "the restore's working space and the download"
+        }
+        var needs: [SpacePlan.Need] = []
+        var disk: Int64 = 0
+        var sparse = true
+        if let diskTo {
+            sparse = Drive.supportsSparseFiles(diskTo)
+            disk = driveSpaceNeeded(r, sparse: sparse)
+            var what = "the Mac's disk"
+            if both && download > 0 {
+                disk += download
+                what = "the Mac's disk and the download"
+            }
+            needs.append(Need(name: Drive.volumeName(diskTo) ?? diskTo.lastPathComponent, bytes: disk, what: what))
+        }
+        var elsewhere: Int64 = 0
+        if let downloadTo, !both, download > 0 {
+            elsewhere = download
+            needs.append(Need(name: downloadName ?? Drive.volumeName(downloadTo) ?? downloadTo.lastPathComponent,
+                              bytes: download, what: "the download"))
+        }
+        return SpacePlan(phone: phone, phoneWhat: phoneWhat, disk: disk, diskSparse: sparse,
+                         download: elsewhere, bothOnOneDrive: both, needs: needs)
+    }
 
     func reset() { if !busy { phase = .idle } }
 
@@ -159,7 +236,7 @@ final class Installer: NSObject, ObservableObject {
         grace = .invalid
     }
 
-    func start(_ release: MacOSRelease, name: String, ramMB: Int, cpus: Int, keepImage: Bool, diskTo: URL? = nil) {
+    func start(_ release: MacOSRelease, name: String, ramMB: Int, cpus: Int, keepImage: Bool, diskDrive: DriveRef? = nil) {
         guard !busy else { return }
         phase = .checking
         machineName = name
@@ -168,27 +245,31 @@ final class Installer: NSObject, ObservableObject {
             MainActor.assumeIsolated { Installer.shared.endGrace() }
         }
         Task {
-            // The picker's URL is security-scoped: hold the drive while the restore writes the disk through it,
-            // and the download's drive while the IPSW is written there. Both go when this Task ends.
-            let diskScoped = diskTo?.startAccessingSecurityScopedResource() ?? false
+            // A picked drive is a security-scoped folder: hold the disk's while the restore writes the disk
+            // through it, and the download's while the IPSW is written there. Both go when this Task ends.
+            let diskLease = diskDrive.flatMap { DriveLease(ref: $0) }
             let downloadLease = Self.downloadDrive.flatMap { DriveLease(ref: $0, mustExist: false) }
             defer {
-                if diskScoped { diskTo?.stopAccessingSecurityScopedResource() }
+                diskLease?.release()
                 downloadLease?.release()
                 UIApplication.shared.isIdleTimerDisabled = false
                 endGrace()
             }
             var made: VirtualMac?
             do {
+                if diskDrive != nil && diskLease == nil {
+                    throw message("The drive the Mac's disk goes to is not connected. Plug it in, or set Install on to this \(Device.name).")
+                }
                 if Self.downloadDrive != nil && downloadLease == nil {
                     throw message("The drive the download goes to is not connected. Plug it in, or set Download to this \(Device.name).")
                 }
-                try checkSpace(release, diskTo: diskTo, downloadTo: downloadLease?.base)
+                HengeLog.log("install", "disk: \(diskLease?.base.path ?? "this \(Device.name)"); download: \(downloadLease?.base.path ?? "this \(Device.name)")")
+                try checkSpace(release, diskTo: diskLease?.base, downloadTo: downloadLease?.base)
                 let rom = try await BootROM.file() // before the long download, so a problem shows up at once
                 HengeLog.log("install", "boot ROM ready")
                 let ipsw = try await download(release)
                 phase = .preparing
-                var mac = try prepare(name: name, ramMB: ramMB, rom: rom, diskTo: diskTo)
+                var mac = try prepare(name: name, ramMB: ramMB, rom: rom, diskTo: diskLease?.base)
                 mac.osName = release.name
                 made = mac
                 phase = .installing
@@ -213,31 +294,24 @@ final class Installer: NSObject, ObservableObject {
     }
 
     private func checkSpace(_ r: MacOSRelease, diskTo: URL?, downloadTo: URL?) throws {
+        let plan = Self.plan(r, diskTo: diskTo, downloadTo: downloadTo, downloadName: Self.downloadDrive?.name)
         let phoneFree = Drive.freeSpace(URL(fileURLWithPath: NSHomeDirectory()))
-        let phoneNeed = Self.spaceNeeded(r, diskOnDrive: diskTo != nil)
-        if phoneFree > 0 && phoneFree < phoneNeed {
-            throw message("This install needs about \(ByteText.string(UInt64(phoneNeed))) free on this \(Device.name); it has \(ByteText.string(UInt64(phoneFree)))."
-                          + (diskTo != nil ? " That room is the restore's work directory and memory: the disk itself goes on the drive." : ""))
+        if phoneFree > 0 && phoneFree < plan.phone {
+            throw message("This install needs about \(ByteText.string(UInt64(plan.phone))) free on this \(Device.name) for \(plan.phoneWhat); it has \(ByteText.string(UInt64(phoneFree)))."
+                          + (plan.disk > 0 ? " The Mac's disk itself goes on the drive." : ""))
         }
-        let downloadHere: Bool
-        if let diskTo, let downloadTo { downloadHere = Drive.sameDrive(diskTo, downloadTo) } else { downloadHere = false }
-        if let diskTo {
-            let sparse = Drive.supportsSparseFiles(diskTo)
-            var need = Self.driveSpaceNeeded(r, sparse: sparse)
-            if downloadHere { need += Self.downloadSpaceNeeded(r) } // both on this drive: one budget
+        if let diskTo, plan.disk > 0 {
             let free = Drive.freeSpace(diskTo)
-            if free > 0 && free < need {
-                throw message("The drive needs about \(ByteText.string(UInt64(need))) free"
-                              + (sparse ? "" : " (it does not keep sparse files, so the disk takes its whole 64 GB)")
-                              + (downloadHere ? " (the disk and the download)" : "")
+            if free > 0 && free < plan.disk {
+                throw message("The drive needs about \(ByteText.string(UInt64(plan.disk))) free for \(plan.bothOnOneDrive ? "the Mac's disk and the download" : "the Mac's disk")"
+                              + (plan.diskSparse ? "" : " (it does not keep sparse files, so the disk takes its whole 64 GB)")
                               + "; it has \(ByteText.string(UInt64(free))).")
             }
         }
-        if let downloadTo, !downloadHere {
-            let need = Self.downloadSpaceNeeded(r)
+        if let downloadTo, plan.download > 0 {
             let free = Drive.freeSpace(downloadTo)
-            if free > 0 && free < need {
-                throw message("The drive needs about \(ByteText.string(UInt64(need))) free for the download; it has \(ByteText.string(UInt64(free))).")
+            if free > 0 && free < plan.download {
+                throw message("The drive needs about \(ByteText.string(UInt64(plan.download))) free for the download; it has \(ByteText.string(UInt64(free))).")
             }
         }
     }

@@ -21,8 +21,9 @@ struct InstallView: View {
     @State private var pickingEverything = false
     /// Why a picked drive could not be kept, shown instead of leaving the row on this device as if nothing happened.
     @State private var driveError: String?
-    /// The drive picked for this install's disk. nil: this device.
-    @State private var installDrive: URL?
+    /// The drive picked for this install's disk (nil: this device). It is kept in Installer, so quitting
+    /// or reopening Henge cannot quietly put the Mac back on the phone.
+    private var installDrive: DriveRef? { Installer.installDrive }
     @AppStorage("henge.cpus") private var cpus = 4
 
     var body: some View {
@@ -52,7 +53,10 @@ struct InstallView: View {
                 }
             }
             .fileImporter(isPresented: $pickingDisk, allowedContentTypes: [.folder]) { result in
-                if case .success(let url) = result { installDrive = url }
+                switch result {
+                case .success(let url): keepDisk(url)
+                case .failure(let error): showImportFailure(error)
+                }
             }
             .fileImporter(isPresented: $pickingDownload, allowedContentTypes: [.folder]) { result in
                 switch result {
@@ -150,7 +154,7 @@ struct InstallView: View {
         DeskHeading("Destination")
         VStack(spacing: 0) {
             Button { pickingDisk = true } label: {
-                destinationRow("Install on", value: installDrive.map { Drive.volumeName($0) ?? $0.lastPathComponent } ?? "This \(Device.name)")
+                destinationRow("Install on", value: installDrive?.name ?? "This \(Device.name)")
             }
             .buttonStyle(.plain)
             Rectangle().fill(Desk.hairline).frame(height: 0.5)
@@ -174,7 +178,7 @@ struct InstallView: View {
             if installDrive != nil || Installer.downloadDrive != nil {
                 Rectangle().fill(Desk.hairline).frame(height: 0.5)
                 Button {
-                    installDrive = nil
+                    Installer.installDrive = nil
                     Installer.downloadDrive = nil
                     refresh += 1
                 } label: {
@@ -199,7 +203,7 @@ struct InstallView: View {
 
         Button(Installer.haveImage(release) ? "Install" : "Download and Install") {
             installer.start(release, name: name.isEmpty ? "Mac" : name, ramMB: ramGB * 1024, cpus: cpus,
-                            keepImage: !deleteAfter, diskTo: installDrive)
+                            keepImage: !deleteAfter, diskDrive: installDrive)
         }
         .buttonStyle(DeskButtonStyle(enabled: jitReady && !Device.chipTooOld))
         .disabled(!jitReady || Device.chipTooOld)
@@ -218,6 +222,24 @@ struct InstallView: View {
         }
     }
 
+    /// The disk's drive. The first drive picked for either row takes the download too, so choosing a
+    /// drive for the Mac means everything goes there, unless the download was given one before.
+    private func keepDisk(_ url: URL) {
+        let name = Drive.volumeName(url) ?? url.lastPathComponent
+        guard let disk = Drive.ref(for: url, named: name) else {
+            driveError = "Henge could not keep a bookmark for “\(name)”. Keep the drive plugged in, pick it again, and make sure Henge can write to it."
+            return
+        }
+        // Only when nothing is downloaded yet: moving the download's folder would hide a whole image
+        // already on the phone and download it again.
+        if Installer.downloadDrive == nil, !Installer.haveImage(release), Installer.partSize(release) == nil,
+           let download = Drive.ref(for: url, file: "Restore images", named: name) {
+            Installer.downloadDrive = download
+        }
+        Installer.installDrive = disk
+        refresh += 1
+    }
+
     /// Puts both destination rows on one drive: the disk straight there, the download in its Restore images folder.
     private func keepDrive(_ url: URL, everything: Bool) {
         let name = Drive.volumeName(url) ?? url.lastPathComponent
@@ -225,15 +247,26 @@ struct InstallView: View {
             driveError = "Henge could not keep a bookmark for “\(name)”. Keep the drive plugged in, pick it again, and make sure Henge can write to it."
             return
         }
+        if everything {
+            guard let disk = Drive.ref(for: url, named: name) else {
+                driveError = "Henge could not keep a bookmark for “\(name)”. Keep the drive plugged in, pick it again, and make sure Henge can write to it."
+                return
+            }
+            Installer.installDrive = disk
+        }
         Installer.downloadDrive = download
-        if everything { installDrive = url }
         refresh += 1
     }
 
     /// One tap when a drive is already chosen for either row: the other row joins it without a second pick.
     private func putEverythingOnOneDrive() {
-        if let base = installDrive ?? Installer.downloadDrive.flatMap({ Drive.resolve($0) }) {
-            keepDrive(base, everything: true)
+        let known = (installDrive ?? Installer.downloadDrive).flatMap { ref -> URL? in
+            guard let lease = DriveLease(ref: ref, mustExist: false) else { return nil }
+            defer { lease.release() }
+            return FileManager.default.fileExists(atPath: lease.base.path) ? lease.base : nil
+        }
+        if let known {
+            keepDrive(known, everything: true)
         } else {
             pickingEverything = true
         }
@@ -246,42 +279,36 @@ struct InstallView: View {
     }
 
     private var chosenDriveName: String? {
-        if let installDrive { return Drive.volumeName(installDrive) ?? installDrive.lastPathComponent }
-        return Installer.downloadDrive?.name
+        installDrive?.name ?? Installer.downloadDrive?.name
     }
 
     private var bothOnOneDrive: Bool {
-        guard let installDrive, let download = Installer.downloadDrive,
-              let base = Drive.resolve(download) else { return false }
-        return Drive.sameDrive(installDrive, base)
+        guard let install = installDrive.flatMap(Drive.resolve),
+              let download = Installer.downloadDrive.flatMap(Drive.resolve) else { return false }
+        return Drive.sameDrive(install, download)
     }
 
-    /// What the install needs where, in the same numbers checkSpace enforces: this device always needs the
-    /// restore's own room, and each drive gets its own figure (one figure when both go to the same drive).
+    /// What the install needs where, from the same plan checkSpace enforces. The phone's figure comes
+    /// first and is named, so a drive's disk can never be read as phone storage.
     private var needsText: String {
-        let phone = Installer.spaceNeeded(release, diskOnDrive: installDrive != nil)
-        var text = "Keep Henge open and the \(Device.name) plugged in. Needs about \(size(phone)) free here"
         let download = Installer.downloadDrive
-        let downloadURL = download.flatMap { Drive.url($0) }
-        var parts: [String] = []
-        var downloadCounted = false
-        if let folder = installDrive {
-            var need = Installer.driveSpaceNeeded(release, sparse: Drive.supportsSparseFiles(folder))
-            var label = Drive.volumeName(folder) ?? folder.lastPathComponent
-            let downloadNeed = Installer.downloadSpaceNeeded(release)
-            if let downloadURL, Drive.sameDrive(folder, downloadURL) {
-                need += downloadNeed
-                downloadCounted = true
-                if downloadNeed > 0 { label += " (the disk and the download)" }
-            }
-            parts.append("about \(size(need)) on \(label)")
+        let diskLease = installDrive.flatMap { DriveLease(ref: $0) }
+        let downloadLease = download.flatMap { DriveLease(ref: $0, mustExist: false) }
+        defer {
+            diskLease?.release()
+            downloadLease?.release()
         }
-        if let downloadURL, !downloadCounted {
-            let need = Installer.downloadSpaceNeeded(release)
-            if need > 0 { parts.append("about \(size(need)) on \(download?.name ?? "the drive") for the download") }
+        let downloadReady = download == nil
+            || (downloadLease.map { FileManager.default.fileExists(atPath: $0.base.path) } ?? false)
+        if (installDrive != nil && diskLease == nil) || !downloadReady {
+            return "The drive is not connected. Plug it in, or tap Keep It All on this \(Device.name) to install from the phone."
         }
-        if !parts.isEmpty { text += ", and " + parts.joined(separator: ", ") }
-        return text + "."
+        let plan = Installer.plan(release, diskTo: diskLease?.base, downloadTo: downloadLease?.base,
+                                  downloadName: download?.name)
+        var parts = ["This \(Device.name): \(size(plan.phone)) (\(plan.phoneWhat))"]
+        for need in plan.needs { parts.append("\(need.name): \(size(need.bytes)) (\(need.what))") }
+        return (plan.needs.isEmpty ? "Keep Henge open." : "Keep Henge open and the drive plugged in.")
+            + " " + parts.joined(separator: ". ") + "."
     }
 
     private func size(_ bytes: Int64) -> String { ByteText.string(UInt64(bytes)) }
