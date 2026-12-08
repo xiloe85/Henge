@@ -542,11 +542,12 @@ final class Installer: NSObject, ObservableObject {
                 HengeLog.log("install", "downloaded \(r.name) to \(dest.path) (\(ByteText.string(Self.fileSize(dest) ?? 0)))")
                 return dest
             } catch {
-                if Task.isCancelled || attempt == 20 { throw error }
+                let reason = Self.why(error)
+                if Task.isCancelled || attempt == 20 { throw reason }
                 // A folder or file that is not there does not come back by waiting: twenty attempts is twenty
                 // more downloads, and the last failure is the one the user sees.
-                if !Self.worthRetrying(error) { throw error }
-                HengeLog.log("install", "download interrupted (\(error.localizedDescription)) at \(ByteText.string(UInt64(RangedDownload.size(of: part)))); going on")
+                if !Self.worthRetrying(reason) { throw reason }
+                HengeLog.log("install", "download interrupted (\(reason.localizedDescription)) at \(ByteText.string(UInt64(RangedDownload.size(of: part)))); going on")
                 try await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
@@ -573,6 +574,13 @@ final class Installer: NSObject, ObservableObject {
             HengeLog.log("install", "the download folder \(imageDirectory.path) cannot be written: \(error.localizedDescription)")
             throw lostDownload()
         }
+    }
+
+    /// The reason to report for a failed attempt: RangedDownload's "couldn't create the download file" is the
+    /// folder going away, and its own text does not say that.
+    private static func why(_ error: Error) -> Error {
+        let ns = error as NSError
+        return ns.domain == "Henge" && ns.code == 4 ? lostDownload() : error
     }
 
     /// Whether another attempt can help: the network can, a folder or file that is not there cannot. Only the
