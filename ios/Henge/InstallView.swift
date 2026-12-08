@@ -183,16 +183,17 @@ struct InstallView: View {
                 }
                 .buttonStyle(.plain)
             }
+            if let note = Installer.forgottenDriveNote { // a drive iOS handed over from inside Henge: said, not silent
+                Rectangle().fill(Desk.hairline).frame(height: 0.5)
+                Text(note)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Desk.dim)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 17)
+                    .padding(.vertical, 12)
+            }
         }
         .deskCard()
-        if let note = Installer.forgottenDriveNote { // a drive iOS handed over from inside Henge: said, not silent
-            Text(note)
-                .font(.system(size: 13))
-                .foregroundStyle(Desk.dim)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 4)
-                .padding(.top, 8)
-        }
         Text("The Mac's disk and the download can go on the drive. The Mac's machine folder, its memory and the restore's own working space stay on this \(Device.name).")
             .font(.system(size: 13))
             .foregroundStyle(Desk.dim)
