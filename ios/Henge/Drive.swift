@@ -69,6 +69,16 @@ enum Drive {
         return pa.count > 1 && pb.count > 1 && pa[1] == pb[1]
     }
 
+    /// Whether a folder is inside an app's own data container. No drive is: whatever is kept there stays on the
+    /// phone, whatever the row says, and iOS may empty it out from under a download that is running. A folder
+    /// picked in Files resolves under Containers/Shared (the document provider's storage), never Containers/Data.
+    static func isOwnStorage(_ url: URL) -> Bool {
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().standardizedFileURL.path
+        if path == home || path.hasPrefix(home + "/") { return true }
+        return path.contains("/Containers/Data/Application/")
+    }
+
     static func freeSpace(_ url: URL) -> Int64 {
         #if canImport(Darwin)
         return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?

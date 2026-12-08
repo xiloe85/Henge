@@ -341,8 +341,8 @@ final class Machines: ObservableObject {
             do {
                 let fm = FileManager.default
                 // A folder inside Henge's own storage is not a drive: the disk would stay on this device.
-                guard !Installer.isOwnStorage(folder) else {
-                    throw message(Installer.ownStorageText(folder.lastPathComponent))
+                guard !Drive.isOwnStorage(folder) else {
+                    throw message(Installer.ownStorageText(folder.lastPathComponent, at: folder.path))
                 }
                 let dir = folder.appendingPathComponent("Henge", isDirectory: true)
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -429,6 +429,11 @@ final class Machines: ObservableObject {
     /// was renamed, or iOS dropped the bookmark. What lives inside the folder is kept.
     func reconnect(_ mac: VirtualMac, to folder: URL) {
         guard let ref = mac.diskDrive else { return }
+        // The disk would be inside Henge's own storage: on this device, not on a drive.
+        guard !Drive.isOwnStorage(folder) else {
+            lastError = Installer.ownStorageText(folder.lastPathComponent, at: folder.path)
+            return
+        }
         let scoped = folder.startAccessingSecurityScopedResource()
         defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
         guard let fresh = Drive.ref(for: folder, file: ref.file,

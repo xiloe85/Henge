@@ -216,35 +216,43 @@ final class Installer: NSObject, ObservableObject {
         UserDefaults.standard.set(true, forKey: destinationsAdoptedKey)
     }
 
-    /// Whether a folder is inside an app's own data container: Henge's, or another one iOS put in the path. No
-    /// drive is. A folder in there leaves the download and the Mac's disk on the phone whatever the row says, and
-    /// iOS may empty it out from under a download that is running. A drive picked in Files resolves under
-    /// Containers/Shared (the document provider's storage), never under Containers/Data.
-    nonisolated static func isOwnStorage(_ url: URL) -> Bool {
-        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
-        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().standardizedFileURL.path
-        if path == home || path.hasPrefix(home + "/") { return true }
-        return path.contains("/Containers/Data/Application/")
+    /// Said whenever a folder turns out to be inside Henge's own storage: the row would name a drive while
+    /// everything kept there stayed on the phone, which is the one thing the drive is for. The path is in it:
+    /// when a real drive pick arrives as a copy inside the container, that path is what says so.
+    nonisolated static func ownStorageText(_ name: String, at path: String) -> String {
+        "Henge got “\(name)” from inside its own storage on this \(Device.name) (\(path)), not from a drive, so anything kept there stays on this \(Device.name). If you picked the drive in Files, that was the copy iOS handed over: pick the drive itself, which has its own row under Locations."
     }
 
-    /// Said whenever a folder turns out to be inside Henge's own storage: the row would name a drive while
-    /// everything kept there stayed on the phone, which is the one thing the drive is for.
-    nonisolated static func ownStorageText(_ name: String) -> String {
-        "Henge received “\(name)” inside its own storage on this \(Device.name), not on a drive, so anything kept there stays on this \(Device.name). In Files, pick the drive itself: it has its own row under Locations."
+    /// Set when a saved destination turned out to be inside Henge's own storage and was dropped, so the Install
+    /// screen says so: both rows going back to this iPhone is then explained, not a pick that did not stick.
+    private static let forgottenDriveNoteKey = "henge.destinations.forgotten"
+
+    nonisolated static var forgottenDriveNote: String? {
+        get { UserDefaults.standard.string(forKey: forgottenDriveNoteKey) }
+        set {
+            if let newValue { UserDefaults.standard.set(newValue, forKey: forgottenDriveNoteKey) }
+            else { UserDefaults.standard.removeObject(forKey: forgottenDriveNoteKey) }
+        }
     }
 
     /// Forgets a saved destination that is inside Henge's own storage. An earlier build could be handed one — a
     /// folder the document picker produced from iOS's own container — and keeping it would send the download and
     /// the disk onto the phone while the row still named a drive.
     nonisolated static func forgetOwnStorageDrives() {
-        if let ref = installDrive, let url = Drive.resolve(ref), isOwnStorage(url) {
+        var dropped: [String] = []
+        if let ref = installDrive, let url = Drive.resolve(ref), Drive.isOwnStorage(url) {
             installDrive = nil
+            dropped.append(ref.name)
             HengeLog.log("install", "Install on was \(ref.name) at \(url.path), inside this \(Device.name)'s own storage: forgotten")
         }
-        if let ref = downloadDrive, let url = Drive.resolve(ref), isOwnStorage(url) {
+        if let ref = downloadDrive, let url = Drive.resolve(ref), Drive.isOwnStorage(url) {
             downloadDrive = nil
+            dropped.append(ref.name)
             HengeLog.log("install", "Download to was \(ref.name) at \(url.path), inside this \(Device.name)'s own storage: forgotten")
         }
+        guard !dropped.isEmpty else { return }
+        let names = Set(dropped).sorted().map { "“\($0)”" }.joined(separator: " and ")
+        forgottenDriveNote = "Henge dropped \(names) as a destination: iOS handed it over from inside Henge's own storage, not from a drive. Pick the drive itself — it is under Locations in Files."
     }
 
     /// Checks a folder the user picked before anything relies on it: resolves it, opens its scope, makes the
@@ -259,9 +267,9 @@ final class Installer: NSObject, ObservableObject {
         guard fm.fileExists(atPath: lease.base.path) else {
             return "That drive is not connected. Plug it in, and pick it again."
         }
-        if isOwnStorage(lease.base) {
+        if Drive.isOwnStorage(lease.base) {
             HengeLog.log("install", "picked “\(ref.name)” at \(lease.base.path): inside this \(Device.name)'s own storage, not a drive")
-            return ownStorageText(ref.name)
+            return ownStorageText(ref.name, at: lease.base.path)
         }
         do {
             for folder in folders {
@@ -415,11 +423,11 @@ final class Installer: NSObject, ObservableObject {
                 }
                 // A folder inside Henge's own storage is not a drive, however it got saved: the download and the
                 // disk would stay on this device while the row named a drive.
-                if let diskLease, Self.isOwnStorage(diskLease.base) {
-                    throw message(Self.ownStorageText(diskDrive?.name ?? diskLease.base.lastPathComponent))
+                if let diskLease, Drive.isOwnStorage(diskLease.base) {
+                    throw message(Self.ownStorageText(diskDrive?.name ?? diskLease.base.lastPathComponent, at: diskLease.base.path))
                 }
-                if let downloadLease, Self.isOwnStorage(downloadLease.base) {
-                    throw message(Self.ownStorageText(Self.downloadDrive?.name ?? downloadLease.base.lastPathComponent))
+                if let downloadLease, Drive.isOwnStorage(downloadLease.base) {
+                    throw message(Self.ownStorageText(Self.downloadDrive?.name ?? downloadLease.base.lastPathComponent, at: downloadLease.base.path))
                 }
                 HengeLog.log("install", "disk: \(diskLease?.base.path ?? "this \(Device.name)"); download: \(downloadLease?.base.path ?? "this \(Device.name)")")
                 place = Self.placeText(disk: diskDrive?.name, download: Self.downloadDrive?.name,
@@ -488,7 +496,7 @@ final class Installer: NSObject, ObservableObject {
             // A whole image downloaded before the drive was picked belongs on the drive, not left on the phone for
             // the user to find again. A move that fails leaves it here and this uses it, rather than re-fetching.
             if Self.downloadDrive != nil, Self.imageIsOnPhone(r) {
-                try FileManager.default.createDirectory(at: Self.imageDirectory, withIntermediateDirectories: true)
+                try Self.makeImageFolder()
                 phase = .downloading
                 received = 0
                 expected = image.bytes
@@ -522,13 +530,15 @@ final class Installer: NSObject, ObservableObject {
             }
             do {
                 try await d.run()
-                // The bytes have to be in the file when the download is done. A file or folder removed under a
-                // long download leaves the open handle writing to nothing, and the move would blame the folder.
-                guard RangedDownload.size(of: part) > r.bytes / 2 else {
-                    throw message(Self.folderGoneText)
-                }
+                // The file has to be there when the download is done: a file or folder removed under a long
+                // download leaves the open handle writing to nothing, and the move would blame the folder.
+                guard RangedDownload.size(of: part) > 0 else { throw Self.lostDownload() }
                 try? FileManager.default.removeItem(at: dest)
-                try FileManager.default.moveItem(at: part, to: dest)
+                do {
+                    try FileManager.default.moveItem(at: part, to: dest)
+                } catch {
+                    throw Self.lostDownload()
+                }
                 HengeLog.log("install", "downloaded \(r.name) to \(dest.path) (\(ByteText.string(Self.fileSize(dest) ?? 0)))")
                 return dest
             } catch {
@@ -544,13 +554,15 @@ final class Installer: NSObject, ObservableObject {
     }
 
 
-    /// Where the download was going, said the way its failure needs it.
-    private static var folderGoneText: String {
-        "Henge cannot write the download to \(downloadDrive?.name ?? "this \(Device.name)") any more: the folder is not there. Plug the drive in, and tap Install again."
+    /// Where the download was going, said the way its failure needs it. Code 9: worthRetrying() stops on it, so
+    /// a folder that went away does not cost twenty more downloads.
+    private static func lostDownload() -> NSError {
+        NSError(domain: "Henge", code: 9, userInfo: [NSLocalizedDescriptionKey:
+            "Henge cannot write the download to \(downloadDrive?.name ?? "this \(Device.name)") any more: the folder it was going into is not there. Plug the drive in, and tap Install again."])
     }
 
     /// Makes the download's folder and writes a byte there, before every attempt: a drive that was unplugged, or a
-    /// folder iOS emptied, then stops the install at once with a message instead of a download that lands nowhere.
+    /// folder iOS emptied, then stops the install at once instead of after a download that lands nowhere.
     private static func makeImageFolder() throws {
         do {
             try FileManager.default.createDirectory(at: imageDirectory, withIntermediateDirectories: true)
@@ -559,15 +571,17 @@ final class Installer: NSObject, ObservableObject {
             try? FileManager.default.removeItem(at: probe)
         } catch {
             HengeLog.log("install", "the download folder \(imageDirectory.path) cannot be written: \(error.localizedDescription)")
-            throw NSError(domain: "Henge", code: 8, userInfo: [NSLocalizedDescriptionKey: folderGoneText])
+            throw lostDownload()
         }
     }
 
-    /// Whether another attempt can help: a network error can, a folder or file that is not there cannot.
+    /// Whether another attempt can help: the network can, a folder or file that is not there cannot. Only the
+    /// three codes RangedDownload uses for a broken transfer are retried (server answered, wrong range, ended
+    /// early); everything else — a file that cannot be made, a folder that is gone — stops at once.
     private static func worthRetrying(_ error: Error) -> Bool {
         let ns = error as NSError
         switch ns.domain {
-        case "Henge": return !(4...9).contains(ns.code) // 4 cannot create the file, 8 the folder, 9 the folder went away
+        case "Henge": return [3, 5, 7].contains(ns.code)
         case NSCocoaErrorDomain, NSPOSIXErrorDomain: return false
         default: return true
         }

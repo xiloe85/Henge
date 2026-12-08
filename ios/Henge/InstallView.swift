@@ -170,6 +170,7 @@ struct InstallView: View {
                 Button {
                     Installer.installDrive = nil
                     Installer.downloadDrive = nil
+                    Installer.forgottenDriveNote = nil
                     refresh += 1
                 } label: {
                     Text("Keep It All on this \(Device.name)")
@@ -184,6 +185,14 @@ struct InstallView: View {
             }
         }
         .deskCard()
+        if let note = Installer.forgottenDriveNote { // a drive iOS handed over from inside Henge: said, not silent
+            Text(note)
+                .font(.system(size: 13))
+                .foregroundStyle(Desk.dim)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
+                .padding(.top, 8)
+        }
         Text("The Mac's disk and the download can go on the drive. The Mac's machine folder, its memory and the restore's own working space stay on this \(Device.name).")
             .font(.system(size: 13))
             .foregroundStyle(Desk.dim)
@@ -254,6 +263,7 @@ struct InstallView: View {
         if let download { Installer.downloadDrive = download }
         let downloadAt = download?.path ?? Installer.downloadDrive?.name ?? "this \(Device.name)"
         HengeLog.log("install", "picked \(name) for the disk; download: \(downloadAt)")
+        Installer.forgottenDriveNote = nil
         refresh += 1
     }
 
@@ -269,6 +279,7 @@ struct InstallView: View {
         if let disk { Installer.installDrive = disk }
         Installer.downloadDrive = download
         HengeLog.log("install", "picked \(name) for the download" + (disk == nil ? "" : " and the disk"))
+        Installer.forgottenDriveNote = nil
         refresh += 1
     }
 
