@@ -216,6 +216,37 @@ final class Installer: NSObject, ObservableObject {
         UserDefaults.standard.set(true, forKey: destinationsAdoptedKey)
     }
 
+    /// Whether a folder is inside an app's own data container: Henge's, or another one iOS put in the path. No
+    /// drive is. A folder in there leaves the download and the Mac's disk on the phone whatever the row says, and
+    /// iOS may empty it out from under a download that is running. A drive picked in Files resolves under
+    /// Containers/Shared (the document provider's storage), never under Containers/Data.
+    nonisolated static func isOwnStorage(_ url: URL) -> Bool {
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().standardizedFileURL.path
+        if path == home || path.hasPrefix(home + "/") { return true }
+        return path.contains("/Containers/Data/Application/")
+    }
+
+    /// Said whenever a folder turns out to be inside Henge's own storage: the row would name a drive while
+    /// everything kept there stayed on the phone, which is the one thing the drive is for.
+    nonisolated static func ownStorageText(_ name: String) -> String {
+        "Henge received “\(name)” inside its own storage on this \(Device.name), not on a drive, so anything kept there stays on this \(Device.name). In Files, pick the drive itself: it has its own row under Locations."
+    }
+
+    /// Forgets a saved destination that is inside Henge's own storage. An earlier build could be handed one — a
+    /// folder the document picker produced from iOS's own container — and keeping it would send the download and
+    /// the disk onto the phone while the row still named a drive.
+    nonisolated static func forgetOwnStorageDrives() {
+        if let ref = installDrive, let url = Drive.resolve(ref), isOwnStorage(url) {
+            installDrive = nil
+            HengeLog.log("install", "Install on was \(ref.name) at \(url.path), inside this \(Device.name)'s own storage: forgotten")
+        }
+        if let ref = downloadDrive, let url = Drive.resolve(ref), isOwnStorage(url) {
+            downloadDrive = nil
+            HengeLog.log("install", "Download to was \(ref.name) at \(url.path), inside this \(Device.name)'s own storage: forgotten")
+        }
+    }
+
     /// Checks a folder the user picked before anything relies on it: resolves it, opens its scope, makes the
     /// folders an install puts there and writes a small file. A drive Henge cannot write to then says so when it
     /// is picked, instead of the row going back to where it was as if nothing happened. nil when it is fine.
@@ -227,6 +258,10 @@ final class Installer: NSObject, ObservableObject {
         let fm = FileManager.default
         guard fm.fileExists(atPath: lease.base.path) else {
             return "That drive is not connected. Plug it in, and pick it again."
+        }
+        if isOwnStorage(lease.base) {
+            HengeLog.log("install", "picked “\(ref.name)” at \(lease.base.path): inside this \(Device.name)'s own storage, not a drive")
+            return ownStorageText(ref.name)
         }
         do {
             for folder in folders {
@@ -378,6 +413,14 @@ final class Installer: NSObject, ObservableObject {
                 if let downloadLease, !FileManager.default.fileExists(atPath: downloadLease.base.path) {
                     throw message("The drive the download goes to is not connected. Plug it in, or set Download to this \(Device.name).")
                 }
+                // A folder inside Henge's own storage is not a drive, however it got saved: the download and the
+                // disk would stay on this device while the row named a drive.
+                if let diskLease, Self.isOwnStorage(diskLease.base) {
+                    throw message(Self.ownStorageText(diskDrive?.name ?? diskLease.base.lastPathComponent))
+                }
+                if let downloadLease, Self.isOwnStorage(downloadLease.base) {
+                    throw message(Self.ownStorageText(Self.downloadDrive?.name ?? downloadLease.base.lastPathComponent))
+                }
                 HengeLog.log("install", "disk: \(diskLease?.base.path ?? "this \(Device.name)"); download: \(downloadLease?.base.path ?? "this \(Device.name)")")
                 place = Self.placeText(disk: diskDrive?.name, download: Self.downloadDrive?.name,
                                        usesDownloadedCopy: Self.imageIsOnPhone(release))
@@ -457,17 +500,20 @@ final class Installer: NSObject, ObservableObject {
             HengeLog.log("install", "using the downloaded \(r.name) at \(image.url.path)")
             return image.url
         }
-        try FileManager.default.createDirectory(at: Self.imageDirectory, withIntermediateDirectories: true)
-        Machines.excludeFromBackup(Self.imageDirectory)
+        Machines.excludeFromBackup(Machines.root)
         phase = .downloading
         // Into a .part file next to where it ends up: an interrupted download (no network, Henge closed or killed)
         // goes on from where it stopped next time, and Install's trash button deletes a partial one too (#58).
         let part = Self.partPath(r)
+        HengeLog.log("install", "download folder: \(Self.imageDirectory.path)")
         received = RangedDownload.size(of: part)
         expected = r.bytes
         if received > 0 { HengeLog.log("install", "going on with \(r.name)'s download from \(ByteText.string(UInt64(received)))") }
         HengeLog.log("install", "downloading \(r.url.absoluteString)")
         for attempt in 1...20 {
+            // Every attempt: the folder is there and Henge can write to it. A folder that went away (iOS cleared
+            // it, the drive was unplugged) says so now, not after a 20 GB download that lands nowhere.
+            try Self.makeImageFolder()
             let d = RangedDownload(url: r.url, part: part) { have, total in
                 Task { @MainActor in
                     Installer.shared.received = have
@@ -476,12 +522,20 @@ final class Installer: NSObject, ObservableObject {
             }
             do {
                 try await d.run()
+                // The bytes have to be in the file when the download is done. A file or folder removed under a
+                // long download leaves the open handle writing to nothing, and the move would blame the folder.
+                guard RangedDownload.size(of: part) > r.bytes / 2 else {
+                    throw message(Self.folderGoneText)
+                }
                 try? FileManager.default.removeItem(at: dest)
                 try FileManager.default.moveItem(at: part, to: dest)
                 HengeLog.log("install", "downloaded \(r.name) to \(dest.path) (\(ByteText.string(Self.fileSize(dest) ?? 0)))")
                 return dest
             } catch {
                 if Task.isCancelled || attempt == 20 { throw error }
+                // A folder or file that is not there does not come back by waiting: twenty attempts is twenty
+                // more downloads, and the last failure is the one the user sees.
+                if !Self.worthRetrying(error) { throw error }
                 HengeLog.log("install", "download interrupted (\(error.localizedDescription)) at \(ByteText.string(UInt64(RangedDownload.size(of: part)))); going on")
                 try await Task.sleep(nanoseconds: 3_000_000_000)
             }
@@ -489,6 +543,35 @@ final class Installer: NSObject, ObservableObject {
         throw message("The download kept failing.")
     }
 
+
+    /// Where the download was going, said the way its failure needs it.
+    private static var folderGoneText: String {
+        "Henge cannot write the download to \(downloadDrive?.name ?? "this \(Device.name)") any more: the folder is not there. Plug the drive in, and tap Install again."
+    }
+
+    /// Makes the download's folder and writes a byte there, before every attempt: a drive that was unplugged, or a
+    /// folder iOS emptied, then stops the install at once with a message instead of a download that lands nowhere.
+    private static func makeImageFolder() throws {
+        do {
+            try FileManager.default.createDirectory(at: imageDirectory, withIntermediateDirectories: true)
+            let probe = imageDirectory.appendingPathComponent(".henge-write-test")
+            try Data([0]).write(to: probe)
+            try? FileManager.default.removeItem(at: probe)
+        } catch {
+            HengeLog.log("install", "the download folder \(imageDirectory.path) cannot be written: \(error.localizedDescription)")
+            throw NSError(domain: "Henge", code: 8, userInfo: [NSLocalizedDescriptionKey: folderGoneText])
+        }
+    }
+
+    /// Whether another attempt can help: a network error can, a folder or file that is not there cannot.
+    private static func worthRetrying(_ error: Error) -> Bool {
+        let ns = error as NSError
+        switch ns.domain {
+        case "Henge": return !(4...9).contains(ns.code) // 4 cannot create the file, 8 the folder, 9 the folder went away
+        case NSCocoaErrorDomain, NSPOSIXErrorDomain: return false
+        default: return true
+        }
+    }
 
     /// Copies a whole image downloaded before the drive was picked onto the drive. Beside its destination until it
     /// is whole, so a copy cut short is never mistaken for the image, and the phone's copy goes only after that: a

@@ -21,6 +21,7 @@ struct HengeApp: App {
         try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
         Machines.shared.collectImports()
         Installer.adoptSavedDrives() // a drive an older build kept for one destination fills the other
+        Installer.forgetOwnStorageDrives() // and a "drive" iOS handed over from its own container is not one
         // The display question: does this iOS have Apple's paravirtualized graphics at all?
         for path in ["/System/Library/Frameworks/ParavirtualizedGraphics.framework/ParavirtualizedGraphics",
                      "/System/Library/PrivateFrameworks/ParavirtualizedGraphics.framework/ParavirtualizedGraphics"] {

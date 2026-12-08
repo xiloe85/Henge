@@ -340,6 +340,10 @@ final class Machines: ObservableObject {
             var target: URL?
             do {
                 let fm = FileManager.default
+                // A folder inside Henge's own storage is not a drive: the disk would stay on this device.
+                guard !Installer.isOwnStorage(folder) else {
+                    throw message(Installer.ownStorageText(folder.lastPathComponent))
+                }
                 let dir = folder.appendingPathComponent("Henge", isDirectory: true)
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 let safe = mac.name.replacingOccurrences(of: "/", with: "-")
