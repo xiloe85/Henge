@@ -134,6 +134,10 @@ final class DriveLease {
         }
     }
 
+    /// Whether iOS gave Henge this folder's security scope. False for a folder in Henge's own storage, and for a
+    /// pick that arrived as a copy iOS made in the app's container — what the log line for a pick says.
+    var holdsScope: Bool { holding }
+
     func release() {
         guard holding else { return }
         holding = false

@@ -267,6 +267,9 @@ final class Installer: NSObject, ObservableObject {
         guard fm.fileExists(atPath: lease.base.path) else {
             return "That drive is not connected. Plug it in, and pick it again."
         }
+        // The URL iOS resolved and whether it gave Henge the folder's scope: a real drive pick and a copy iOS
+        // made in the app's container differ in both, and this is the line that tells them apart.
+        HengeLog.log("install", "checked “\(ref.name)” at \(lease.base.absoluteString); scope: \(lease.holdsScope ? "open" : "none")")
         if Drive.isOwnStorage(lease.base) {
             HengeLog.log("install", "picked “\(ref.name)” at \(lease.base.path): inside this \(Device.name)'s own storage, not a drive")
             return ownStorageText(ref.name, at: lease.base.path)
@@ -518,6 +521,7 @@ final class Installer: NSObject, ObservableObject {
         expected = r.bytes
         if received > 0 { HengeLog.log("install", "going on with \(r.name)'s download from \(ByteText.string(UInt64(received)))") }
         HengeLog.log("install", "downloading \(r.url.absoluteString)")
+        var emptyAttempts = 0
         for attempt in 1...20 {
             // Every attempt: the folder is there and Henge can write to it. A folder that went away (iOS cleared
             // it, the drive was unplugged) says so now, not after a 20 GB download that lands nowhere.
@@ -531,8 +535,10 @@ final class Installer: NSObject, ObservableObject {
             do {
                 try await d.run()
                 // The file has to be there when the download is done: a file or folder removed under a long
-                // download leaves the open handle writing to nothing, and the move would blame the folder.
-                guard RangedDownload.size(of: part) > 0 else { throw Self.lostDownload() }
+                // download leaves the open handle writing to nothing, and the move would blame the folder. An
+                // empty file is the other thing this sees — a connection that sent nothing — so they differ.
+                guard FileManager.default.fileExists(atPath: part.path) else { throw Self.lostDownload() }
+                guard RangedDownload.size(of: part) > 0 else { throw Self.emptyDownload() }
                 try? FileManager.default.removeItem(at: dest)
                 do {
                     try FileManager.default.moveItem(at: part, to: dest)
@@ -547,6 +553,12 @@ final class Installer: NSObject, ObservableObject {
                 // A folder or file that is not there does not come back by waiting: twenty attempts is twenty
                 // more downloads, and the last failure is the one the user sees.
                 if !Self.worthRetrying(reason) { throw reason }
+                // An attempt that brings nothing back can take half an hour to fail; three of those is a network
+                // or a server that will not work today, not a hiccup, and twenty is six hours of nothing.
+                if (reason as NSError).code == 10 {
+                    emptyAttempts += 1
+                    if emptyAttempts >= 3 { throw reason }
+                }
                 HengeLog.log("install", "download interrupted (\(reason.localizedDescription)) at \(ByteText.string(UInt64(RangedDownload.size(of: part)))); going on")
                 try await Task.sleep(nanoseconds: 3_000_000_000)
             }
@@ -560,6 +572,12 @@ final class Installer: NSObject, ObservableObject {
     private static func lostDownload() -> NSError {
         NSError(domain: "Henge", code: 9, userInfo: [NSLocalizedDescriptionKey:
             "Henge cannot write the download to \(downloadDrive?.name ?? "this \(Device.name)") any more: the folder it was going into is not there. Plug the drive in, and tap Install again."])
+    }
+
+    /// Nothing came back: the connection stalled, or the server sent no body. Another attempt is worth it.
+    private static func emptyDownload() -> NSError {
+        NSError(domain: "Henge", code: 10, userInfo: [NSLocalizedDescriptionKey:
+            "The download came back with nothing in it; Henge will try again."])
     }
 
     /// Makes the download's folder and writes a byte there, before every attempt: a drive that was unplugged, or a
@@ -589,7 +607,7 @@ final class Installer: NSObject, ObservableObject {
     private static func worthRetrying(_ error: Error) -> Bool {
         let ns = error as NSError
         switch ns.domain {
-        case "Henge": return [3, 5, 7].contains(ns.code)
+        case "Henge": return [3, 5, 7, 10].contains(ns.code)
         case NSCocoaErrorDomain, NSPOSIXErrorDomain: return false
         default: return true
         }
