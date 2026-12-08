@@ -549,13 +549,14 @@ final class Installer: NSObject, ObservableObject {
                 return dest
             } catch {
                 let reason = Self.why(error)
+                let failure = reason as NSError
                 if Task.isCancelled || attempt == 20 { throw reason }
                 // A folder or file that is not there does not come back by waiting: twenty attempts is twenty
                 // more downloads, and the last failure is the one the user sees.
                 if !Self.worthRetrying(reason) { throw reason }
                 // An attempt that brings nothing back can take half an hour to fail; three of those is a network
                 // or a server that will not work today, not a hiccup, and twenty is six hours of nothing.
-                if (reason as NSError).code == 10 {
+                if failure.domain == "Henge", failure.code == 10 {
                     emptyAttempts += 1
                     if emptyAttempts >= 3 { throw reason }
                 }
@@ -574,10 +575,11 @@ final class Installer: NSObject, ObservableObject {
             "Henge cannot write the download to \(downloadDrive?.name ?? "this \(Device.name)") any more: the folder it was going into is not there. Plug the drive in, and tap Install again."])
     }
 
-    /// Nothing came back: the connection stalled, or the server sent no body. Another attempt is worth it.
+    /// Nothing came back: the connection stalled, or the server sent no body. Another attempt is worth it — this
+    /// is also the last thing on screen when three of them have failed, so it does not promise a retry.
     private static func emptyDownload() -> NSError {
         NSError(domain: "Henge", code: 10, userInfo: [NSLocalizedDescriptionKey:
-            "The download came back with nothing in it; Henge will try again."])
+            "The download came back with nothing in it. Check the connection, then tap Install again."])
     }
 
     /// Makes the download's folder and writes a byte there, before every attempt: a drive that was unplugged, or a
