@@ -41,22 +41,24 @@ typedef struct HvMmio {
 } HvMmio;
 
 typedef struct HvBlock {
-    uint32_t jit_gen; /* full flushes when it was made */
     uint64_t va, pa;
-    uint32_t flags;      /* HV_BLOCK_* state the translation depends on */
-    uint32_t ninsns;
+    uint16_t flags;      /* HV_BLOCK_* state the translation depends on */
+    uint16_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
     uint32_t gen;        /* page_gen of its page when translated */
+    uint32_t ninsns;
+    uint32_t jit_gen;    /* full flushes when it was made */
     struct HvRam *ram;   /* where its page lives, for a quick staleness check */
     uint64_t pg;
     uint32_t *code;
     struct HvBlock *next;
-    uint32_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
 } HvBlock;
 
 #define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
 #define HV_BLOCK_FPOFF 2u        /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
 #define HV_BLOCK_SPX   4u        /* EL1 with SPSel = 1 (SP_EL1 in use, SP_EL0 banked) */
 #define HV_BLOCK_PAN   8u        /* EL1 with PSTATE.PAN set (selects TLB table 2) */
+
+_Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN) <= UINT16_MAX, "HvBlock.flags width");
 
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
@@ -131,6 +133,7 @@ typedef struct HvStats {
 } HvStats;
 
 #define HV_MAX_CPUS 8
+_Static_assert(HV_MAX_CPUS <= UINT16_MAX, "HvBlock.maker width");
 #define HV_WHINT_MANY (1ull << 63) /* whint: more than three; else up to three TLB codes + 1, 16 bits each */
 
 /* What each CPU has to itself and keeps across hv_cpu_reset (tests copy HvCpu
