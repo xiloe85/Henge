@@ -73,10 +73,27 @@ enum Drive {
     /// phone, whatever the row says, and iOS may empty it out from under a download that is running. A folder
     /// picked in Files resolves under Containers/Shared (the document provider's storage), never Containers/Data.
     static func isOwnStorage(_ url: URL) -> Bool {
-        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        isOwnStoragePath(url.resolvingSymlinksInPath().standardizedFileURL.path)
+    }
+
+    /// The same for a path saved when a folder was picked: iOS removes the copies it made in the Inbox, so the
+    /// path may no longer exist and cannot be resolved first.
+    static func isOwnStorage(path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        return isOwnStoragePath(URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path)
+    }
+
+    private static func isOwnStoragePath(_ path: String) -> Bool {
         let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().standardizedFileURL.path
         if path == home || path.hasPrefix(home + "/") { return true }
         return path.contains("/Containers/Data/Application/")
+    }
+
+    /// Whether Henge is running as a guest of LiveContainer. LiveContainer sets LC_HOME_PATH to a home inside its
+    /// own Documents/Data/Application tree, and its file picker fix can then turn a pick into a copy in Henge's
+    /// Inbox, which is why a folder from a drive can arrive inside Henge's own storage.
+    static var isInLiveContainer: Bool {
+        getenv("LC_HOME_PATH") != nil || NSHomeDirectory().contains("/Documents/Data/Application/")
     }
 
     static func freeSpace(_ url: URL) -> Int64 {

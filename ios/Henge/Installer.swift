@@ -216,11 +216,31 @@ final class Installer: NSObject, ObservableObject {
         UserDefaults.standard.set(true, forKey: destinationsAdoptedKey)
     }
 
+    /// Whether a path is where the file picker puts a copy of what it picked: an Inbox in the app's container.
+    /// LiveContainer links its Inbox to the app's own, so a copied folder lands under Documents/Inbox too.
+    nonisolated private static func isPickerCopy(_ path: String) -> Bool {
+        path.contains("/Inbox/")
+    }
+
+    /// The cause and the fix when a pick came back as a copy inside Henge's own storage. Picking again only gives
+    /// another copy until the cause is gone. The settings live in LiveContainer: its picker fix copies picked
+    /// folders, and its bundle ID setting makes the signed app ID match the one the picker hands folders to.
+    nonisolated private static var pickCopyAdvice: String {
+        if Drive.isInLiveContainer {
+            return "Henge is running inside LiveContainer, whose “(Legacy) Fix File Picker” setting copies picked folders. To use a drive, install Henge outside LiveContainer, signed with its own bundle ID. Or try LiveContainer's settings for Henge: turn off “(Legacy) Fix File Picker” and turn on “Use LiveContainer's Bundle ID”, then pick the drive again."
+        }
+        return "iOS does this when the file picker cannot open the folder in place, which happens when Henge is signed with another app's profile. Install Henge signed with its own bundle ID, then pick the folder on the drive again."
+    }
+
     /// Said whenever a folder turns out to be inside Henge's own storage: the row would name a drive while
-    /// everything kept there stayed on the phone, which is the one thing the drive is for. The path is in it:
-    /// when a real drive pick arrives as a copy inside the container, that path is what says so.
+    /// everything kept there stayed on the phone, which is the one thing the drive is for. A copy the picker made
+    /// (an Inbox path) gets the cause and the fix next to it; a folder picked inside Henge's own folder does not.
     nonisolated static func ownStorageText(_ name: String, at path: String) -> String {
-        "Henge got “\(name)” from inside its own storage on this \(Device.name) (\(path)), not from a drive, so anything kept there stays on this \(Device.name). If you picked the drive in Files, that was the copy iOS handed over: pick the drive itself, which has its own row under Locations."
+        guard isPickerCopy(path) else {
+            return "Henge got “\(name)” from inside its own storage on this \(Device.name) (\(path)), not from a drive, so anything kept there stays on this \(Device.name). Pick a folder on the drive itself; a folder under On My iPhone > Henge is on this \(Device.name)."
+        }
+        let head = "Henge got a copy of “\(name)”, not the folder on the drive: it is inside Henge's own storage on this \(Device.name) (\(path)), so anything kept there stays on this \(Device.name). "
+        return head + pickCopyAdvice
     }
 
     /// Set when a saved destination turned out to be inside Henge's own storage and was dropped, so the Install
@@ -235,24 +255,36 @@ final class Installer: NSObject, ObservableObject {
         }
     }
 
+    /// Where a saved destination lies inside Henge's own storage, or nil. The bookmark decides when it still
+    /// resolves; the path it was picked at is the fallback, because iOS removes the copies it made in the Inbox
+    /// and the bookmark then resolves to nothing at all — a saved "drive" that can never come back.
+    nonisolated private static func ownStoragePath(_ ref: DriveRef) -> String? {
+        if let url = Drive.resolve(ref) { return Drive.isOwnStorage(url) ? url.path : nil }
+        return Drive.isOwnStorage(path: ref.path) ? ref.path : nil
+    }
+
     /// Forgets a saved destination that is inside Henge's own storage. An earlier build could be handed one — a
     /// folder the document picker produced from iOS's own container — and keeping it would send the download and
     /// the disk onto the phone while the row still named a drive.
     nonisolated static func forgetOwnStorageDrives() {
         var dropped: [String] = []
-        if let ref = installDrive, let url = Drive.resolve(ref), Drive.isOwnStorage(url) {
+        var droppedCopy = false
+        if let ref = installDrive, let path = ownStoragePath(ref) {
             installDrive = nil
             dropped.append(ref.name)
-            HengeLog.log("install", "Install on was \(ref.name) at \(url.path), inside this \(Device.name)'s own storage: forgotten")
+            droppedCopy = droppedCopy || isPickerCopy(path)
+            HengeLog.log("install", "Install on was \(ref.name) at \(path), inside this \(Device.name)'s own storage: forgotten")
         }
-        if let ref = downloadDrive, let url = Drive.resolve(ref), Drive.isOwnStorage(url) {
+        if let ref = downloadDrive, let path = ownStoragePath(ref) {
             downloadDrive = nil
             dropped.append(ref.name)
-            HengeLog.log("install", "Download to was \(ref.name) at \(url.path), inside this \(Device.name)'s own storage: forgotten")
+            droppedCopy = droppedCopy || isPickerCopy(path)
+            HengeLog.log("install", "Download to was \(ref.name) at \(path), inside this \(Device.name)'s own storage: forgotten")
         }
         guard !dropped.isEmpty else { return }
         let names = Set(dropped).sorted().map { "“\($0)”" }.joined(separator: " and ")
-        forgottenDriveNote = "Henge dropped \(names) as a destination: iOS handed it over from inside Henge's own storage, not from a drive. Pick the drive itself — it is under Locations in Files."
+        forgottenDriveNote = "Henge dropped \(names) as a destination: "
+            + (droppedCopy ? "it was a copy in Henge's own storage, not the drive." : "it is inside Henge's own storage, not on a drive.")
     }
 
     /// Checks a folder the user picked before anything relies on it: resolves it, opens its scope, makes the
