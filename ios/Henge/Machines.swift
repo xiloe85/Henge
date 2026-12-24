@@ -344,6 +344,11 @@ final class Machines: ObservableObject {
                 guard !Drive.isOwnStorage(folder) else {
                     throw message(Installer.ownStorageText(folder.lastPathComponent, at: folder.path))
                 }
+                // A drive whose format stops at 4 GB in one file cannot hold the Mac's 64 GB disk, so say that
+                // before a copy that would die at 4 GB.
+                if let refusal = Installer.smallFileRefusal(folder, bytes: 64 << 30, what: "the Mac's disk") {
+                    throw message(refusal)
+                }
                 let dir = folder.appendingPathComponent("Henge", isDirectory: true)
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 let safe = mac.name.replacingOccurrences(of: "/", with: "-")

@@ -96,25 +96,103 @@ enum Drive {
         getenv("LC_HOME_PATH") != nil || NSHomeDirectory().contains("/Documents/Data/Application/")
     }
 
+    /// Bytes free on the volume holding `url`: the room iOS says is available for important usage, else the
+    /// plain available capacity, else what statfs() counts. 0 only when none of them answers.
     static func freeSpace(_ url: URL) -> Int64 {
         #if canImport(Darwin)
-        return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage ?? 0
+        if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+                                                          .volumeAvailableCapacityKey]) {
+            if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
+            if let plain = values.volumeAvailableCapacity, plain > 0 { return Int64(plain) }
+        }
+        var fs = statfs()
+        if statfs(url.path, &fs) == 0, fs.f_bsize > 0, fs.f_bavail > 0 {
+            return Int64(fs.f_bavail) * Int64(fs.f_bsize)
+        }
+        return 0
         #else
         return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?
             .volumeAvailableCapacity.map(Int64.init) ?? 0
         #endif
     }
 
-    /// APFS keeps the 64 GB disk sparse (~26 GB once macOS is on it); exFAT, FAT and HFS+ make it the full 64 GB.
-    static func supportsSparseFiles(_ url: URL) -> Bool {
+    /// The mounted filesystem's type at `url`, lowercased ("apfs", "exfat", "msdos" for FAT32): nil when it
+    /// cannot be read. External drives on iOS are mounted through LIFS, so there this says "lifs" and not the
+    /// drive's own format: the volume capabilities and resource values are what say that.
+    static func fileSystemType(_ url: URL) -> String? {
         #if canImport(Darwin)
         var fs = statfs()
-        guard statfs(url.path, &fs) == 0 else { return false }
+        guard statfs(url.path, &fs) == 0 else { return nil }
         let type = withUnsafePointer(to: &fs.f_fstypename) { pointer in
             pointer.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) }
         }
-        return type == "apfs"
+        return type.lowercased()
+        #else
+        return nil
+        #endif
+    }
+
+    /// The largest single file the volume holding `url` accepts, in bytes, or nil when it does not say. A
+    /// FAT32 drive answers 4 GiB - 1 byte, which is under every restore image (12-25 GB) and under the Mac's
+    /// 64 GB disk, so a pick can say so at once instead of a download stopping at 4 GB.
+    static func maxFileSize(_ url: URL) -> Int64? {
+        #if canImport(Darwin)
+        // The documented question first: the volume's own answer, which iOS gives for the drive's own format.
+        if let values = try? url.resourceValues(forKeys: [.volumeMaximumFileSizeKey]),
+           let max = values.volumeMaximumFileSize, max > 0 {
+            return Int64(max)
+        }
+        // LIFS answers volume capabilities for the drive's own format: without the "files over 4 GB" capability
+        // no restore image and no 64 GB disk fits, whatever statfs() calls the mount.
+        if let caps = volumeCapabilities(url), caps.valid.0 & UInt32(VOL_CAP_FMT_2TB_FILESIZE) != 0,
+           caps.capabilities.0 & UInt32(VOL_CAP_FMT_2TB_FILESIZE) == 0 {
+            return (4 << 30) - 1
+        }
+        // A locally mounted FAT volume names its format in statfs(): "msdos" is FAT32.
+        if ["msdos", "vfat", "fat32", "fat"].contains(fileSystemType(url) ?? "") {
+            return (4 << 30) - 1
+        }
+        return nil
+        #else
+        return nil
+        #endif
+    }
+
+    #if canImport(Darwin)
+    /// getattrlist's reply to ATTR_VOL_CAPABILITIES alone: a length, then the capability sets.
+    private struct VolumeCapabilities {
+        var length: UInt32 = 0
+        var caps = vol_capabilities_attr_t()
+    }
+
+    /// The format capabilities the volume holding `url` answers for, or nil. Volume attributes are only answered
+    /// for the volume's root, so the mount point statfs() names is what is asked.
+    private static func volumeCapabilities(_ url: URL) -> vol_capabilities_attr_t? {
+        var fs = statfs()
+        guard statfs(url.path, &fs) == 0 else { return nil }
+        let capacity = MemoryLayout.size(ofValue: fs.f_mntonname)
+        let mount = withUnsafePointer(to: &fs.f_mntonname) { pointer in
+            pointer.withMemoryRebound(to: CChar.self, capacity: capacity) { String(cString: $0) }
+        }
+        var request = attrlist()
+        request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        request.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_CAPABILITIES)
+        var reply = VolumeCapabilities()
+        guard getattrlist(mount, &request, &reply, MemoryLayout<VolumeCapabilities>.size, 0) == 0 else { return nil }
+        return reply.caps
+    }
+    #endif
+
+    /// Whether the volume at `url` keeps sparse files: APFS does, exFAT and FAT do not, so the 64 GB disk takes
+    /// room for its holes there. iOS mounts external drives through LIFS, so the volume's own capability answers
+    /// for the drive's format where statfs() only names the mount.
+    static func supportsSparseFiles(_ url: URL) -> Bool {
+        #if canImport(Darwin)
+        if let values = try? url.resourceValues(forKeys: [.volumeSupportsSparseFilesKey]),
+           let sparse = values.volumeSupportsSparseFiles {
+            return sparse
+        }
+        return fileSystemType(url) == "apfs"
         #else
         return true
         #endif

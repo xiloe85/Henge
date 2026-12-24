@@ -71,6 +71,9 @@ final class Installer: NSObject, ObservableObject {
     @Published private(set) var machineName = ""
     /// Where this run is putting the download and the Mac's disk, for the progress screen.
     @Published private(set) var place = ""
+    /// Set once the restore's virtual machine starts: the engine allows one Mac per launch, so only a failure
+    /// after this point needs Henge quit and opened again.
+    @Published private(set) var startedMac = false
 
     /* Background time, so a moment out of the foreground (a notification, iPhone Mirroring reconnecting)
        does not suspend the restore at once; iOS gives about 30 s. */
@@ -300,11 +303,18 @@ final class Installer: NSObject, ObservableObject {
             return "That drive is not connected. Plug it in, and pick it again."
         }
         // The URL iOS resolved and whether it gave Henge the folder's scope: a real drive pick and a copy iOS
-        // made in the app's container differ in both, and this is the line that tells them apart.
-        HengeLog.log("install", "checked “\(ref.name)” at \(lease.base.absoluteString); scope: \(lease.holdsScope ? "open" : "none")")
+        // made in the app's container differ in both, and this is the line that tells them apart. The drive's
+        // format and file-size limit are here too: a report about a drive can be read against them.
+        HengeLog.log("install", "checked “\(ref.name)” at \(lease.base.absoluteString); scope: \(lease.holdsScope ? "open" : "none"); \(driveFacts(lease.base))")
         if Drive.isOwnStorage(lease.base) {
             HengeLog.log("install", "picked “\(ref.name)” at \(lease.base.path): inside this \(Device.name)'s own storage, not a drive")
             return ownStorageText(ref.name, at: lease.base.path)
+        }
+        // FAT32 stops at 4 GB in one file: neither a restore image nor the Mac's disk fits on it, so the pick is
+        // refused now, before a 4 GB download is wasted on a file that cannot grow past that.
+        if let limit = Drive.maxFileSize(lease.base), limit < Self.smallestImage {
+            HengeLog.log("install", "picked “\(ref.name)” at \(lease.base.path): a file there stops at \(ByteText.string(limit))")
+            return smallFileText(ref.name, limit: limit, what: "the macOS download and the Mac's disk")
         }
         do {
             for folder in folders {
@@ -317,6 +327,35 @@ final class Installer: NSObject, ObservableObject {
             return "Henge cannot write to “\(ref.name)”: \(error.localizedDescription)"
         }
         return nil
+    }
+
+    /// The smallest file any install writes to a drive: the smallest restore image is ~12 GB, the Mac's disk
+    /// 64 GB. A drive that cannot hold a file this big cannot hold anything Henge puts on it.
+    nonisolated static let smallestImage: Int64 = MacOSRelease.all.map(\.bytes).min() ?? 12 << 30
+
+    /// The drive's format, free space and file-size limit for the log. iOS mounts external drives through LIFS,
+    /// so its own name for the format is the one that says what the drive is.
+    nonisolated static func driveFacts(_ url: URL) -> String {
+        let format = (try? url.resourceValues(forKeys: [.volumeLocalizedFormatDescriptionKey]))?.volumeLocalizedFormatDescription
+            ?? Drive.fileSystemType(url) ?? "unknown format"
+        let limit = Drive.maxFileSize(url).map { ", largest file \(ByteText.string($0))" } ?? ""
+        return "\(format), \(ByteText.string(Drive.freeSpace(url))) free\(limit)"
+    }
+
+    /// Said when a drive cannot hold a file as big as what goes on it. FAT32 (MS-DOS (FAT) in Files) stops at
+    /// 4 GiB - 1 byte: a download there dies at 4 GB and the 64 GB disk cannot be made. Erasing the drive as
+    /// exFAT or APFS is the only cure, and erasing deletes what is on the drive, so the message says both.
+    nonisolated static func smallFileText(_ name: String, limit: Int64, what: String) -> String {
+        "“\(name)” cannot hold a file larger than \(ByteText.string(limit)) — FAT32 (MS-DOS (FAT) in Files) has this limit. That is too small for \(what). Save what is on the drive, then erase it in Files as APFS (or exFAT if you also use the drive on Windows): hold the drive under Locations, tap Erase, pick the format, and tap Erase again. Erasing deletes everything on the drive. Then pick the drive again."
+    }
+
+    /// Refuses a drive whose largest file is smaller than `bytes`, the file an install writes there. Logs the
+    /// drive's facts either way.
+    nonisolated static func smallFileRefusal(_ url: URL, bytes: Int64, what: String) -> String? {
+        let name = Drive.volumeName(url) ?? url.lastPathComponent
+        HengeLog.log("install", "drive “\(name)” at \(url.path): \(driveFacts(url))")
+        guard let limit = Drive.maxFileSize(url), limit < bytes else { return nil }
+        return smallFileText(name, limit: limit, what: what)
     }
 
     /// Where a run puts things, for the progress screen. A whole image downloaded before the drive was picked is
@@ -417,7 +456,7 @@ final class Installer: NSObject, ObservableObject {
                          download: elsewhere, bothOnOneDrive: both, needs: needs)
     }
 
-    func reset() { if !busy { phase = .idle; place = "" } }
+    func reset() { if !busy { phase = .idle; place = ""; startedMac = false } }
 
     private func endGrace() {
         guard grace != .invalid else { return }
@@ -428,6 +467,7 @@ final class Installer: NSObject, ObservableObject {
     func start(_ release: MacOSRelease, name: String, ramMB: Int, cpus: Int, keepImage: Bool, diskDrive: DriveRef? = nil) {
         guard !busy else { return }
         phase = .checking
+        startedMac = false
         machineName = name
         UIApplication.shared.isIdleTimerDisabled = true // the screen locking would suspend the download and the restore
         grace = UIApplication.shared.beginBackgroundTask(withName: "Henge install") {
@@ -498,16 +538,19 @@ final class Installer: NSObject, ObservableObject {
 
     private func checkSpace(_ r: MacOSRelease, diskTo: URL?, downloadTo: URL?) throws {
         let plan = Self.plan(r, diskTo: diskTo, downloadTo: downloadTo, downloadName: Self.downloadDrive?.name)
+        let phoneFree = Drive.freeSpace(URL(fileURLWithPath: NSHomeDirectory()))
         // The figures the check enforces, in the log: a report about the wrong number can be read against them.
         let needs = plan.needs.map { "\(ByteText.string($0.bytes)) on \($0.name) (\($0.what))" }.joined(separator: ", ")
-        HengeLog.log("install", "space: \(ByteText.string(plan.phone)) free on this \(Device.name) for \(plan.phoneWhat)"
-                     + (needs.isEmpty ? "" : "; " + needs))
-        let phoneFree = Drive.freeSpace(URL(fileURLWithPath: NSHomeDirectory()))
+        HengeLog.log("install", "space: this \(Device.name) needs \(ByteText.string(plan.phone)) for \(plan.phoneWhat), has \(ByteText.string(phoneFree)) free"
+                     + (needs.isEmpty ? "" : "; needs " + needs))
         if phoneFree > 0 && phoneFree < plan.phone {
             throw message("This install needs about \(ByteText.string(UInt64(plan.phone))) free on this \(Device.name) for \(plan.phoneWhat); it has \(ByteText.string(UInt64(phoneFree)))."
                           + (plan.disk > 0 ? " The Mac's disk itself goes on the drive." : ""))
         }
         if let diskTo, plan.disk > 0 {
+            if let refusal = Self.smallFileRefusal(diskTo, bytes: 64 << 30, what: plan.bothOnOneDrive ? "the Mac's disk and the download" : "the Mac's disk") {
+                throw message(refusal)
+            }
             let free = Drive.freeSpace(diskTo)
             if free > 0 && free < plan.disk {
                 throw message("The drive needs about \(ByteText.string(UInt64(plan.disk))) free for \(plan.bothOnOneDrive ? "the Mac's disk and the download" : "the Mac's disk")"
@@ -516,6 +559,7 @@ final class Installer: NSObject, ObservableObject {
             }
         }
         if let downloadTo, plan.download > 0 {
+            if let refusal = Self.smallFileRefusal(downloadTo, bytes: r.bytes, what: "the download") { throw message(refusal) }
             let free = Drive.freeSpace(downloadTo)
             if free > 0 && free < plan.download {
                 throw message("The drive needs about \(ByteText.string(UInt64(plan.download))) free for the download; it has \(ByteText.string(UInt64(free))).")
@@ -629,10 +673,20 @@ final class Installer: NSObject, ObservableObject {
     }
 
     /// The reason to report for a failed attempt: RangedDownload's "couldn't create the download file" is the
-    /// folder going away, and its own text does not say that.
+    /// folder going away, and its own text does not say that. A write that fails on the drive (full, too large
+    /// for its format, unplugged) arrives as a bare "The file couldn't be saved.": name the drive and what to
+    /// check, and keep the system's own description beside it.
     private static func why(_ error: Error) -> Error {
         let ns = error as NSError
-        return ns.domain == "Henge" && ns.code == 4 ? lostDownload() : error
+        if ns.domain == "Henge" && ns.code == 4 { return lostDownload() }
+        guard ns.domain == NSCocoaErrorDomain || ns.domain == NSPOSIXErrorDomain else { return error }
+        HengeLog.log("install", "writing the download failed: \(ns.domain) \(ns.code): \(String(describing: error))")
+        if let drive = downloadDrive {
+            return NSError(domain: "Henge", code: 11, userInfo: [NSLocalizedDescriptionKey:
+                "Henge could not save the download on “\(drive.name)”: \(error.localizedDescription) Check that the drive is still plugged in, has enough free space, and is formatted as exFAT or APFS (FAT32 stops at 4 GB). What was downloaded so far is kept."])
+        }
+        return NSError(domain: "Henge", code: 11, userInfo: [NSLocalizedDescriptionKey:
+            "Henge could not save the download on this \(Device.name): \(error.localizedDescription) Check that this \(Device.name) has free space. What was downloaded so far is kept."])
     }
 
     /// Whether another attempt can help: the network can, a folder or file that is not there cannot. Only the
@@ -745,6 +799,7 @@ final class Installer: NSObject, ObservableObject {
         let work = mac.directory.appendingPathComponent("restore", isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         var buffer = [CChar](repeating: 0, count: 256)
+        startedMac = true
         let rc = henge_vm_install(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, ipsw.path, work.path, ram, Int32(cpus),
                                   &buffer, buffer.count)
         if rc != 0 { throw message(String(cString: buffer)) }
