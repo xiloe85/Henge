@@ -6,6 +6,25 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A faster Mac
+- Upstream's JIT changes: a loop's exit check is hoisted into the hot part (on by default,
+  `aabd75f`); block records shrink from 80 to 64 bytes, the slow paths get denser (about 10%
+  fewer JIT words) and a private interrupt refreshes only its own CPU (`ba06f2a`); the display's
+  surface hash reads every byte in eight chains (`d3e3659`).
+- Fewer stalls waiting for other CPUs' TLB acknowledgements, from lemmylin's PR #218:
+  `HV_SYNC_WAIT=1` (a CPU waiting for acknowledgements sleeps after a short spin) and
+  `HV_RANGE_DROP=256` (TLBIs of up to 256 pages are done by the issuing CPU) are the defaults;
+  a remote drop no longer gives up when the target is caching a branch target in another page;
+  `HV_TLB_FLUSH_ALL=1` clears the whole TLB on a full flush for an A/B.
+- No shared statistics writes on hot paths (from Henge-X's `2f22278`): counters and the debug
+  rings are updated only with `HV_STATS` / `HV_LOG`, and `HV_STATS` is off by default. Put
+  `HV_STATS=10` in `Documents/henge-env.txt` to get the stats lines back. `core/` and `devices/`
+  are built for the A14 (`-mcpu=apple-a14`), which also brings LSE atomics.
+- Timer register writes update only that CPU's timer lines (no device lock, no polling of the
+  other devices); a due timer with interrupts masked runs its tick inline; the 1 ms kicker wakes
+  CPU 0 every tick and the other CPUs every fourth; anonymous guest RAM asks the kernel not to
+  page it out (`MADV_PROTECT`).
+
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
   a Magic Trackpad 2 (Apple's vendor multitouch format) on the xHCI USB bus, so the guest's

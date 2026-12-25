@@ -343,9 +343,15 @@ void hv_vm_destroy(void) {
 
 static void *kicker_thread(void *unused) {
     (void)unused;
+    unsigned kicks = 0;
     while (!atomic_load(&kicker_stopped)) {
         usleep(1000);
-        hv_machine_kick_all(&m);
+        /* CPU 0 keeps the device-poll floor every millisecond. The other CPUs' own timers
+           and the requests other CPUs post reach them far sooner than every fourth
+           millisecond, and a kick a CPU does not need is an exit and a dispatcher pass each. */
+        hv_machine_kick_cpu(&m, 0);
+        if (!(++kicks & 3))
+            for (int i = 1; i < m.ncpus; i++) hv_machine_kick_cpu(&m, i);
     }
     return NULL;
 }

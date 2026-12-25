@@ -251,8 +251,10 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     default: goto other;
     }
     /* Timer outputs follow their registers at once, as in hardware: a masked
-       timer must drop its line before the handler's EOI. */
-    if (m->tick) m->tick(m, cpu);
+       timer must drop its line before the handler's EOI. Only this CPU's timer
+       lines move: no device lock and no polling of other devices. */
+    if (m->timer_tick) m->timer_tick(m, cpu);
+    else if (m->tick) m->tick(m, cpu);
     return 0;
 other:
     /* PAuth key registers (CRn 2, CRm 1..3): kept, never used, since signing is a no-op. */

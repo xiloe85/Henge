@@ -362,6 +362,16 @@ void hv_machine_kick_all(HvMachine *m) {
     __asm__ volatile("sev" ::: "memory");
 }
 
+/* The same exit request, one CPU at a time: the 1 ms kicker keeps CPU 0's device-poll
+   floor while the other CPUs need only an occasional visit. A kick a CPU does not need
+   is an exit and a dispatcher pass each. */
+void hv_machine_kick_cpu(HvMachine *m, int i) {
+    if (i < 0 || i >= m->ncpus || !m->cpus[i]) return;
+    if (m->stats_interval) m->stats.kick_src[2]++;
+    __atomic_store_n(&m->cpus[i]->exit_req, 1, __ATOMIC_SEQ_CST);
+    __asm__ volatile("sev" ::: "memory");
+}
+
 void hv_machine_halt(HvMachine *m, enum HvHaltReason reason) {
     for (int i = 0; i < m->ncpus; i++) if (m->cpus[i]) {
         /* CPU_ON resets a parked CPU under this lock. It must not erase a
