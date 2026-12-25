@@ -294,7 +294,7 @@ static void *fast_resume(HvCpu *cpu) {
            the block. The line stays raised until the guest unmasks, and the next fast resume then
            refuses (the interrupt check above) and the dispatcher delivers it. Unmasked, it is being
            taken now: leave. */
-        if (!(cpu->daif & HV_PSTATE_I) || !m->timer_tick) {
+        if ((cpu->daif & (HV_PSTATE_I | HV_PSTATE_F)) != (HV_PSTATE_I | HV_PSTATE_F) || !m->timer_tick) {
             if (m->stats_interval) m->stats.fr_fail[3]++;
             return NULL;
         }
@@ -1107,8 +1107,9 @@ static int run_loop(HvCpu *cpu, int one) {
         if (m->stats_interval) m->stats.why[why]++;
         /* The debugging ring and the block count are written by every CPU into the one machine struct, so
            they cost a cache line bouncing between cores on every dispatcher pass: kept only when something
-           reads them (HV_LOG / gen checks for the ring, HV_STATS for the count; the app sums icount). */
-        if (__builtin_expect(m->log || m->gen_checks, 0)) m->stats.recent[m->stats.nrecent++ & 15] = cpu->pc | cpu->el;
+           reads them (m->debug_ring: HV_LOG set, HV_JIT_POISON or HV_STATS; HV_STATS for the count;
+           the app sums the per-CPU icount). log alone (1 on iOS) no longer keeps the ring. */
+        if (__builtin_expect(m->debug_ring, 0)) m->stats.recent[m->stats.nrecent++ & 15] = cpu->pc | cpu->el;
         if (why == 5 && m->stats_interval) {
             int kind = 6;
             /* A plain walk: fetching could raise an abort in the guest. */

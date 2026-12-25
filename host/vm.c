@@ -277,6 +277,8 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (r != 0) return fail(err, errlen, "Cannot set up the JIT region.");
     m.log = c->log;
     m.gen_checks = getenv("HV_JIT_POISON") != NULL;
+    /* The dispatcher/exception debugging rings are shared writes on hot paths: only when something reads them. */
+    m.debug_ring = getenv("HV_LOG") != NULL || m.gen_checks;
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */

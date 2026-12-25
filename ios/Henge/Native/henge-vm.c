@@ -223,7 +223,11 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
             return failed_start();
         }
     }
-    if (getenv("HV_STATS")) hv_vm_machine()->stats_interval = atoi(getenv("HV_STATS"));
+    if (getenv("HV_STATS")) {
+        HvMachine *m = hv_vm_machine();
+        m->stats_interval = atoi(getenv("HV_STATS"));
+        m->debug_ring = 1; /* the stats prints include the recent-blocks ring */
+    }
     return started(err, errlen);
 }
 

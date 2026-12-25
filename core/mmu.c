@@ -661,6 +661,7 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
    HV_WALK_ANY: a process switch, which saves and restores many entries and the stashes. */
 #define HV_WALK_ANY (~0ull)
 #define WALK_LOG 8
+_Static_assert(sizeof ((HvPerCpu *)0)->ijc_va == WALK_LOG * sizeof(uint64_t), "HvPerCpu.ijc_va holds WALK_LOG entries");
 #define WALK_PAGE_BITS 0x00ffffffffffc000ull /* by the low 56 bits, as drops compare tagged addresses */
 
 static void walk_begin(HvCpu *cpu, uint64_t va) {

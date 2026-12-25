@@ -16,14 +16,14 @@ Every change keeps its original author in the git history.
   `HV_RANGE_DROP=256` (TLBIs of up to 256 pages are done by the issuing CPU) are the defaults;
   a remote drop no longer gives up when the target is caching a branch target in another page;
   `HV_TLB_FLUSH_ALL=1` clears the whole TLB on a full flush for an A/B.
-- No shared statistics writes on hot paths (from Henge-X's `2f22278`): counters and the debug
-  rings are updated only with `HV_STATS` / `HV_LOG`, and `HV_STATS` is off by default. Put
-  `HV_STATS=10` in `Documents/henge-env.txt` to get the stats lines back. `core/` and `devices/`
-  are built for the A14 (`-mcpu=apple-a14`), which also brings LSE atomics.
+- No shared statistics writes on hot paths (from Henge-X's `2f22278`): counters are updated only
+  with `HV_STATS` on, and the debugging rings (`stats.recent`, `stats.elchg`) only with `HV_LOG`
+  set (or `HV_JIT_POISON`, or `HV_STATS` on); `HV_STATS` is off by default. Put `HV_STATS=10` in
+  `Documents/henge-env.txt` to get the stats lines back. `core/` and `devices/` are built for the
+  A14 (`-mcpu=apple-a14`), which also brings LSE atomics.
 - Timer register writes update only that CPU's timer lines (no device lock, no polling of the
   other devices); a due timer with interrupts masked runs its tick inline; the 1 ms kicker wakes
-  CPU 0 every tick and the other CPUs every fourth; anonymous guest RAM asks the kernel not to
-  page it out (`MADV_PROTECT`).
+  CPU 0 every tick and the other CPUs every fourth.
 
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as

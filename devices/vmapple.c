@@ -292,13 +292,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
             }
         }
     }
-    if (b->ram == MAP_FAILED) {
-        b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        /* Anonymous guest RAM: ask the kernel not to page it out (MADV_PROTECT, value 1024 on
-           Darwin; the iPhoneOS SDK omits the name, the kernel knows it). A purged page would
-           refault zeroed, which zeroes the device tree and panics iBoot. Refused: left as is. */
-        if (b->ram != MAP_FAILED) madvise(b->ram, ram_size, 1024);
-    }
+    if (b->ram == MAP_FAILED) b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (b->ram == MAP_FAILED) return -1;
     b->rom = mmap(NULL, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (b->rom == MAP_FAILED) return -1;
